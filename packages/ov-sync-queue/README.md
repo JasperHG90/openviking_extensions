@@ -23,21 +23,28 @@ $ ovsq status -p ~/other             # another folder than the current one
 
 ## Install
 
-Download the archive for your platform from the newest
-`ov-sync-queue-v*` release on
-[the releases page](https://github.com/JasperHG90/openviking_extensions/releases).
-Each holds one `ovsq` binary, for `darwin-arm64`, `darwin-amd64`,
-`linux-amd64` or `linux-arm64`:
-
 ```bash
-# version: the newest ov-sync-queue-v* tag on the releases page.
-# platform: darwin-arm64, darwin-amd64, linux-amd64 or linux-arm64.
-version=0.2.0 platform=darwin-arm64
-mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/JasperHG90/openviking_extensions/releases/download/ov-sync-queue-v$version/ovsq-$version-$platform.tar.gz" |
-    tar -xz -C ~/.local/bin ovsq
-ovsq version                 # needs ~/.local/bin on your PATH
+curl -fsSL https://raw.githubusercontent.com/JasperHG90/openviking_extensions/main/packages/ov-sync-queue/install.sh | bash
 ```
+
+The installer finds the newest `ov-sync-queue-v*` release, picks the build
+for your machine (macOS or Linux, Apple Silicon/ARM or Intel), checks it
+against the release's `SHA256SUMS`, and puts `ovsq` in `~/.local/bin`. It
+tells you if that folder is not on your PATH. Options go after
+`bash -s --`: `--version 0.2.0` installs a given release, `--to DIR`
+another folder.
+
+Update later with:
+
+```console
+$ ovsq update            # replace this ovsq with the newest release
+$ ovsq update --check    # only say whether there is one
+```
+
+Releases after 0.2.0 have `ovsq update`; from 0.2.0 or older, run the
+installer again. A source build (`ovsq version` says `dev`) only updates
+with `--version`, so a release never replaces your own build by surprise.
+Set `GITHUB_TOKEN` if GitHub's limit of 60 requests an hour gets in the way.
 
 Or build it from source with Go 1.26 or later:
 
@@ -149,7 +156,8 @@ plain lines.
 
 Release it with the `release` workflow (package `ov-sync-queue`). It runs
 `check.sh`, tags `ov-sync-queue-vX.Y.Z`, and attaches an archive per
-platform holding the binary with the version stamped in, plus `SHA256SUMS`.
+platform holding the binary with the version stamped in, `SHA256SUMS`, and
+`install.sh` pinned to that release.
 
 ```console
 $ ./check.sh          # gofmt, go vet, go test: the same gate CI and the loop run

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,6 +22,7 @@ import (
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/s3store"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/scan"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/syncer"
+	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/update"
 )
 
 const baseConfig = "[target]\nprefix = \"JasperHG90/notes\"\n"
@@ -469,5 +475,112 @@ func TestEmptyPathIsRefused(t *testing.T) {
 		if code, _ := ovsq(t, fakestore.New(), args...); code != 2 {
 			t.Errorf("%q: exit %d, want 2", args, code)
 		}
+	}
+}
+
+// fakeReleases serves one ovsq release, 0.3.0, for this platform.
+func fakeReleases(t *testing.T, body string) {
+	t.Helper()
+	var arc bytes.Buffer
+	zw := gzip.NewWriter(&arc)
+	tw := tar.NewWriter(zw)
+	tw.WriteHeader(&tar.Header{Name: "ovsq", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg})
+	tw.Write([]byte(body))
+	tw.Close()
+	zw.Close()
+	asset := update.Asset("0.3.0", runtime.GOOS, runtime.GOARCH)
+	sum := sha256.Sum256(arc.Bytes())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases":
+			fmt.Fprint(w, `[{"tag_name": "ov-sync-queue-v0.3.0"}, {"tag_name": "ov-sync-queue-v0.2.0"}]`)
+		case "/download/ov-sync-queue-v0.3.0/" + asset:
+			w.Write(arc.Bytes())
+		case "/download/ov-sync-queue-v0.3.0/SHA256SUMS":
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(sum[:]), asset)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	oldU, oldV := newUpdater, version
+	newUpdater = func() *update.Updater {
+		return &update.Updater{API: srv.URL + "/releases", Download: srv.URL + "/download", HTTP: srv.Client()}
+	}
+	t.Cleanup(func() { newUpdater, version = oldU, oldV })
+}
+
+func TestUpdate(t *testing.T) {
+	fakeReleases(t, "the new ovsq")
+	exe := filepath.Join(t.TempDir(), "ovsq")
+	if err := os.WriteFile(exe, []byte("the old ovsq"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldExe := executable
+	executable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { executable = oldExe })
+
+	version = "0.3.0"
+	if code, out := ovsq(t, nil, "update"); code != 0 || !strings.Contains(out, "is the newest release") {
+		t.Fatalf("up to date: exit %d, out %q", code, out)
+	}
+	version = "0.2.0"
+	if code, out := ovsq(t, nil, "update", "--check"); code != 0 || !strings.Contains(out, "ovsq 0.3.0 is out") {
+		t.Fatalf("--check: exit %d, out %q", code, out)
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "the old ovsq" {
+		t.Fatal("--check replaced the binary")
+	}
+	if code, out := ovsq(t, nil, "update"); code != 0 || !strings.Contains(out, "from 0.2.0 to 0.3.0") {
+		t.Fatalf("update: exit %d, out %q", code, out)
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "the new ovsq" {
+		t.Fatalf("binary is %q", got)
+	}
+	if code, _ := ovsq(t, nil, "update", "--version", "9.9.9"); code != 1 {
+		t.Fatalf("a missing release: exit %d, want 1", code)
+	}
+}
+
+func TestUpdateRefusals(t *testing.T) {
+	fakeReleases(t, "unused")
+	version = "0.2.0"
+	for _, args := range [][]string{
+		{"update", "--version", "0.3.0", "--check"},
+		{"update", "--version", "latest"},
+		{"update", "--version", "v"},
+		{"update", "somefolder"},
+	} {
+		if code, _ := ovsq(t, nil, args...); code != 2 {
+			t.Errorf("%q: exit %d, want 2", args, code)
+		}
+	}
+	if code, out := ovsq(t, nil, "update", "-h"); code != 0 || !strings.Contains(out, "update") {
+		t.Errorf("update -h: exit %d", code)
+	}
+	version = "dev"
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"update"}, &out, &errOut, nil); code != 2 ||
+		!strings.Contains(errOut.String(), "source build") {
+		t.Errorf("dev build: exit %d, stderr %q", code, errOut.String())
+	}
+}
+
+func TestUpdateRateLimitHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	oldU, oldV := newUpdater, version
+	newUpdater = func() *update.Updater {
+		return &update.Updater{API: srv.URL, Download: srv.URL, HTTP: srv.Client()}
+	}
+	t.Cleanup(func() { newUpdater, version = oldU, oldV })
+	version = "0.2.0"
+	var out, errOut bytes.Buffer
+	if code := run(context.Background(), []string{"update"}, &out, &errOut, nil); code != 1 ||
+		!strings.Contains(errOut.String(), "GITHUB_TOKEN") {
+		t.Errorf("exit %d, stderr %q", code, errOut.String())
 	}
 }

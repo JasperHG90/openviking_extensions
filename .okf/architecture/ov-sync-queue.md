@@ -14,6 +14,7 @@ sources:
   - resource: "packages/ov-sync-queue/internal/syncer/syncer.go"
   - resource: "packages/ov-sync-queue/internal/s3store/s3store.go"
   - resource: "packages/ov-sync-queue/internal/ui/ui.go"
+  - resource: "packages/ov-sync-queue/internal/update/update.go"
 ---
 
 # ov-sync-queue: a local folder into the ov-sync bucket
@@ -74,6 +75,11 @@ refusal codes into `ErrDenied` and an empty credential chain into `ErrNoCredenti
 (NoSuchKey becomes `syncer.ErrNotFound`), and
 `main` prints each with what to do about it.
 
+`ovsq update` (`internal/update`) finds the newest `ov-sync-queue-v*` release
+through the GitHub API, downloads the archive for this OS and CPU, checks it
+against the release's `SHA256SUMS`, and renames the new binary over the
+running one. `install.sh` does the same from a shell, for a first install.
+
 ## Invariants
 
 | Must stay true | Enforced by |
@@ -93,8 +99,8 @@ with a no-list identity. It needs docker and is not a gate.
 
 ## Depicts
 
-- Entry point: `packages/ov-sync-queue/main.go` (`ovsq init`, `status`, `run`, `version`)
+- Entry point: `packages/ov-sync-queue/main.go` (`ovsq init`, `status`, `run`, `update`, `version`)
 - Modules: `internal/config`, `internal/scan`, `internal/state`,
-  `internal/syncer`, `internal/s3store`, `internal/ui` under
+  `internal/syncer`, `internal/s3store`, `internal/ui`, `internal/update` under
   `packages/ov-sync-queue/`
 - Invariants: the table above

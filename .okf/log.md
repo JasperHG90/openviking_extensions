@@ -13,3 +13,4 @@
 ## 2026-11-29
 
 - Added `decisions/0006-ovsq-styles-its-output-only-on-a-terminal` with `kmctl new decision`.
+- Added `decisions/0007-ovsq-updates-itself-from-github-releases` with `kmctl new decision`.

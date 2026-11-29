@@ -7,6 +7,8 @@ sources:
   - resource: packages/ov-sync-queue/internal/s3store/s3store.go
   - resource: packages/ov-sync-queue/main.go
   - resource: .github/workflows/release.yaml
+  - resource: packages/ov-sync-queue/install.sh
+  - resource: packages/ov-sync-queue/internal/update/update.go
 ---
 
 # Set up ovsq
@@ -35,19 +37,28 @@ own place under it with `subdir`.
 
 ### 1. Install ovsq
 
-Download the archive for your platform from the newest
-`ov-sync-queue-v*` release on
-[the releases page](https://github.com/JasperHG90/openviking_extensions/releases):
-
 ```bash
-# version: the newest ov-sync-queue-v* tag on the releases page.
-# platform: darwin-arm64, darwin-amd64, linux-amd64 or linux-arm64.
-version=0.2.0 platform=darwin-arm64
-mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/JasperHG90/openviking_extensions/releases/download/ov-sync-queue-v$version/ovsq-$version-$platform.tar.gz" |
-    tar -xz -C ~/.local/bin ovsq
-ovsq version                 # needs ~/.local/bin on your PATH
+curl -fsSL https://raw.githubusercontent.com/JasperHG90/openviking_extensions/main/packages/ov-sync-queue/install.sh | bash
 ```
+
+The installer finds the newest `ov-sync-queue-v*` release, picks the build
+for your machine (macOS or Linux, Apple Silicon/ARM or Intel), checks it
+against the release's `SHA256SUMS`, and puts `ovsq` in `~/.local/bin`. It
+tells you if that folder is not on your PATH. Options go after
+`bash -s --`: `--version 0.2.0` installs a given release, `--to DIR`
+another folder.
+
+Update later with:
+
+```console
+$ ovsq update            # replace this ovsq with the newest release
+$ ovsq update --check    # only say whether there is one
+```
+
+Releases after 0.2.0 have `ovsq update`; from 0.2.0 or older, run the
+installer again. A source build (`ovsq version` says `dev`) only updates
+with `--version`, so a release never replaces your own build by surprise.
+Set `GITHUB_TOKEN` if GitHub's limit of 60 requests an hour gets in the way.
 
 Or build it from source with Go 1.26 or later:
 

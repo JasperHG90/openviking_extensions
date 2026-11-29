@@ -28,8 +28,8 @@ repos:
     rev: v0.10.0
     hooks:
       - id: shellcheck
-        name: shellcheck (ov-skills)
-        files: ^packages/ov-skills/.*\.sh$
+        name: shellcheck (ov-skills, ovsq installer)
+        files: ^packages/(ov-skills/.*|ov-sync-queue/install)\.sh$
 
   - repo: https://github.com/pre-commit/mirrors-mypy
     rev: v1.18.2

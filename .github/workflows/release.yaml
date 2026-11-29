@@ -377,6 +377,14 @@ jobs:
           echo "$got"
           test "$got" = "ovsq $VERSION"
 
+          # The installer, pinned to this release, as ov-skills' is: someone
+          # who downloads it from this page gets this version.
+          cd "$GITHUB_WORKSPACE"
+          sed "s|^PINNED_VERSION=.*|PINNED_VERSION=\"$VERSION\"|" \
+            packages/ov-sync-queue/install.sh > "$dist/install.sh"
+          chmod 755 "$dist/install.sh"
+          grep -q "^PINNED_VERSION=\"$VERSION\"\$" "$dist/install.sh"
+
       - name: Write ovsq's install notes
         if: ${{ inputs.package == 'ov-sync-queue' }}
         env:
@@ -393,22 +401,19 @@ jobs:
             echo
             echo "### Install"
             echo
-            echo "Pick your platform (\`darwin-arm64\`, \`darwin-amd64\`,"
-            echo "\`linux-amd64\` or \`linux-arm64\`):"
+            echo "The installer picks your platform, checks the download against"
+            echo "\`SHA256SUMS\`, and puts \`ovsq\` in \`~/.local/bin\`:"
             echo
             echo '```bash'
-            echo "platform=darwin-arm64"
-            echo "mkdir -p ~/.local/bin"
-            echo "curl -fsSL $REPO/releases/download/$TAG/ovsq-$VERSION-\$platform.tar.gz | tar -xz -C ~/.local/bin ovsq"
-            echo "ovsq version   # needs ~/.local/bin on your PATH"
+            echo "curl -fsSL $REPO/releases/download/$TAG/install.sh | bash"
             echo '```'
             echo
-            echo "\`SHA256SUMS\` lists each archive's checksum; check a download with"
-            echo "\`shasum -a 256 -c SHA256SUMS --ignore-missing\`. On macOS, a"
-            echo "binary downloaded in a browser is quarantined; the \`curl\` route above is not."
+            echo "Have an ovsq newer than 0.2.0? Run \`ovsq update\` instead."
             echo
-            echo "Then follow [Set up ovsq]($REPO/blob/$TAG/docs/how-to/set-up-ovsq.md)"
-            echo "for the prefix map, the S3 key and the config."
+            echo "Or download the archive for your platform below by hand. On macOS, a"
+            echo "binary downloaded in a browser is quarantined; the \`curl\` route is not."
+            echo
+            echo "Then follow [Set up ovsq]($REPO/blob/$TAG/docs/how-to/set-up-ovsq.md)."
           } > NOTES.md
 
       # A Firefox extension is neither a wheel nor a script: it is a directory

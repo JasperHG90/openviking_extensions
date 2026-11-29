@@ -8,6 +8,7 @@ sources:
   - resource: packages/ov-sync-queue/internal/syncer/syncer.go
   - resource: packages/ov-sync-queue/internal/s3store/s3store.go
   - resource: packages/ov-sync-queue/internal/ui/ui.go
+  - resource: packages/ov-sync-queue/internal/update/update.go
 ---
 
 # ovsq commands and config
@@ -26,6 +27,7 @@ to OpenViking.
 | `ovsq init [-p FOLDER]` | Writes a starter `ov-sync-queue.toml`. Refuses when one exists. |
 | `ovsq status [-p FOLDER]` | Prints where the files go, then what the next run would upload and delete. Writes nothing, not even the local cache. |
 | `ovsq run [-p FOLDER] [--delete]` | Uploads new and changed files and writes the manifest. Without `--delete`, it reports files gone from the folder; with it, it removes their keys. When the scan selects no files at all, `--delete` removes nothing and the run exits 1, since that is likelier a wrong folder than an emptied one. With a `subdir`, it also refuses (exit 1) a manifest that lists files outside that subdir: another folder writes it too, and `--delete` would remove that folder's files. |
+| `ovsq update [--check] [--version V]` | Replaces the running `ovsq` with the newest release (or release `V`) for this OS and CPU, after checking it against the release's `SHA256SUMS`. With `--check`, only says whether a newer release exists; it does not take `--version`. A source build (version `dev`) refuses without `--version` (exit 2). `GITHUB_TOKEN`, when set, lifts GitHub's limit of 60 API requests an hour. Exits 1 when GitHub cannot be reached, the release has no build for this machine, the checksum does not match, or the binary's folder is not writable. |
 | `ovsq version` | Prints `ovsq` and its version: the release's, or `dev` for a source build. `--version` does the same. |
 | `ovsq --help` | Prints the commands, options, where files go, credentials and exit codes. |
 

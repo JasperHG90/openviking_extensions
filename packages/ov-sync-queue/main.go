@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/config"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/s3store"
@@ -21,6 +23,7 @@ import (
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/state"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/syncer"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/ui"
+	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/update"
 )
 
 const (
@@ -34,6 +37,7 @@ var helpSections = []ui.Section{
 		{"init", "write a starter ov-sync-queue.toml in the folder"},
 		{"status", "show what the next run would do; writes nothing"},
 		{"run", "upload what changed"},
+		{"update", "replace this ovsq with the newest release; --check only says\nwhether there is one, --version V picks a release"},
 		{"version", "print the version (or --version)"},
 	}},
 	{Title: "Options", Rows: [][2]string{
@@ -53,7 +57,7 @@ MINIO_ROOT_USER and MINIO_ROOT_PASSWORD; then ~/.aws/credentials
   eval "$(localstack token s3 local-ov-sync)"`},
 	{Title: "Exit status", Rows: [][2]string{
 		{"0", "every file synced"},
-		{"1", "an upload, delete or manifest write failed (re-run to retry\nthose), the manifest could not be read, or --delete was refused"},
+		{"1", "an upload, delete or manifest write failed (re-run to retry\nthose), the manifest could not be read, --delete was refused,\nor update could not fetch, check or write the new binary"},
 		{"2", "a usage or config error, or no credentials at all"},
 	}},
 }
@@ -136,8 +140,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 	cmd, rest := args[0], args[1:]
 	switch cmd {
 	case "init", "status", "run":
+	case "update":
+		return updateCmd(ctx, rest, out, errs, usageError)
 	default:
-		return usageError("unknown command %q: use init, status, run or version", cmd)
+		return usageError("unknown command %q: use init, status, run, update or version", cmd)
 	}
 	fs := flag.NewFlagSet("ovsq "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // errors are printed below, styled
@@ -247,6 +253,92 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 		return 1
 	}
 	return 0
+}
+
+// Swapped in tests.
+var (
+	newUpdater = update.GitHub
+	executable = func() (string, error) {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(exe)
+	}
+)
+
+func updateCmd(ctx context.Context, args []string, out, errs *ui.Printer, usageError func(string, ...any) int) int {
+	fs := flag.NewFlagSet("ovsq update", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	check := fs.Bool("check", false, "only say whether a newer release exists")
+	want := fs.String("version", "", "install this release instead of the newest")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			out.Help(usageLine, intro, helpSections)
+			return 0
+		}
+		return usageError("ovsq update: %v", err)
+	}
+	if fs.NArg() > 0 {
+		return usageError("ovsq update takes no folder")
+	}
+	target := strings.TrimPrefix(*want, "v")
+	switch {
+	case *want != "" && !update.Valid(target):
+		return usageError("--version %q is not a release version like 0.3.0", *want)
+	case *want != "" && *check:
+		return usageError("--check looks for the newest release; leave out --version")
+	case *want == "" && version == "dev":
+		errs.Error(errors.New("this ovsq is a source build (version dev)"),
+			"a release would replace your own build. To do that anyway, pass the\nrelease: ovsq update --version X.Y.Z")
+		return 2
+	}
+	u := newUpdater()
+	if target == "" {
+		out.Step("Looking up the newest release...")
+		latest, err := u.Latest(ctx)
+		if err != nil {
+			errs.Error(err, updateHint(err, ""))
+			return 1
+		}
+		target = latest
+		if !update.Newer(target, version) {
+			out.Summary(fmt.Sprintf("ovsq %s is the newest release", version), false)
+			return 0
+		}
+	}
+	if *check {
+		out.Summary(fmt.Sprintf("ovsq %s is out; you have %s. Run `ovsq update` to get it.", target, version), false)
+		return 0
+	}
+	exe, err := executable()
+	if err != nil {
+		errs.Error(fmt.Errorf("finding this ovsq binary: %w", err), "")
+		return 1
+	}
+	out.Step("Downloading ovsq %s for %s-%s...", target, runtime.GOOS, runtime.GOARCH)
+	if err := u.Install(ctx, target, runtime.GOOS, runtime.GOARCH, exe); err != nil {
+		errs.Error(err, updateHint(err, filepath.Dir(exe)))
+		return 1
+	}
+	out.Summary(fmt.Sprintf("updated %s from %s to %s", exe, version, target), false)
+	return 0
+}
+
+const installURL = "https://raw.githubusercontent.com/JasperHG90/openviking_extensions/main/packages/ov-sync-queue/install.sh"
+
+// updateHint says what to do about a failed update, or "".
+func updateHint(err error, dir string) string {
+	var httpErr *update.HTTPError
+	switch {
+	case errors.As(err, &httpErr) && httpErr.RateLimited:
+		return "GitHub allows 60 requests an hour without a token. Wait, or set\nGITHUB_TOKEN to any GitHub token and try again."
+	case errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS):
+		return fmt.Sprintf("you may not write %s. Run it with sudo, or install to a folder\nof your own:\n  curl -fsSL %s | bash -s -- --to ~/.local/bin", dir, installURL)
+	case isNetErr(err):
+		return "cannot reach GitHub. Check your connection."
+	}
+	return ""
 }
 
 func initCmd(folder string, out, errs *ui.Printer) int {
