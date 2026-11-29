@@ -36,6 +36,12 @@ Rejected:
 - **Styling always.** Escape codes and box characters in a log or a pipe
   break the scripts that read the output.
 
+The same request drew a progress bar in place of a line per file on a
+terminal, and moved the file list out of `status` into its own command:
+`status` counts what a run would do, `ovsq diff` lists every file that
+differs (new, changed, gone). Rejected: keeping the list in `status`, which
+buried the counts under thousands of lines on a big folder.
+
 ## Consequences
 
 - One more dependency tree (lipgloss and its terminal helpers).

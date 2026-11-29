@@ -42,7 +42,7 @@ queue, `ov-sync-consumer`, OpenViking) lives in JasperHG90/localstack.
 
 ## Where it stands
 
-`ovsq` has `init`, `status`, `run`, `update` and `version`, and the release
+`ovsq` has `init`, `status`, `diff`, `run`, `update` and `version`, and the release
 workflow ships it as stamped static binaries
 ([ADR 0005](decisions/0005-ship-ovsq-as-stamped-static-binaries-from-the-release-workflow.md)),
 which `install.sh` and `ovsq update` fetch and check

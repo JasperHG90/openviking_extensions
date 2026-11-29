@@ -35,7 +35,8 @@ each change from a queue and writes it to OpenViking.`
 var helpSections = []ui.Section{
 	{Title: "Commands", Rows: [][2]string{
 		{"init", "write a starter ov-sync-queue.toml in the folder"},
-		{"status", "show what the next run would do; writes nothing"},
+		{"status", "count what the next run would do; writes nothing"},
+		{"diff", "list every file that differs from the bucket's manifest: new,\nchanged, gone; writes nothing"},
 		{"run", "upload what changed"},
 		{"update", "replace this ovsq with the newest release; --check only says\nwhether there is one, --version V picks a release"},
 		{"version", "print the version (or --version)"},
@@ -139,11 +140,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
-	case "init", "status", "run":
+	case "init", "status", "diff", "run":
 	case "update":
 		return updateCmd(ctx, rest, out, errs, usageError)
 	default:
-		return usageError("unknown command %q: use init, status, run, update or version", cmd)
+		return usageError("unknown command %q: use init, status, diff, run, update or version", cmd)
 	}
 	fs := flag.NewFlagSet("ovsq "+cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard) // errors are printed below, styled
@@ -215,8 +216,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 	if t.Subdir != "" {
 		dest += t.Subdir + "/"
 	}
+	readOnly := cmd == "status" || cmd == "diff"
 	title := "ovsq " + cmd
-	if cmd == "status" {
+	if readOnly {
 		title += " (dry run: writes nothing)"
 	}
 	out.Panel(title, [][2]string{
@@ -224,7 +226,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 		{"Syncs to", dest},
 		{"Manifest", t.Bucket + "/" + cfg.ManifestKey()},
 	})
-	readOnly := cmd == "status"
 	cache, err := state.Open(filepath.Join(folder, scan.CacheFile), readOnly)
 	if err != nil {
 		errs.Error(fmt.Errorf("opening the local cache: %w", err),
@@ -242,8 +243,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 		errs.Error(err, hint(err, cfg))
 		return 1
 	}
-	if readOnly {
+	switch cmd {
+	case "status":
 		eng.Report(plan)
+		return 0
+	case "diff":
+		eng.Diff(plan)
 		return 0
 	}
 	if res := eng.Run(ctx, plan, del); res.Failed > 0 {

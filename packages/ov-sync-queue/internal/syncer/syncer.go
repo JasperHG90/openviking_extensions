@@ -26,7 +26,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/config"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/scan"
@@ -61,6 +60,7 @@ type Upload struct {
 	Rel          string // relative to the root
 	ManifestPath string // relative to the prefix
 	SHA256       string // as hashed during the scan
+	New          bool   // not in the manifest yet; else its file changed
 }
 
 // Plan is what a run would do.
@@ -160,10 +160,12 @@ func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
 		e.ui().Step("The manifest lists %s synced earlier.", plural(len(old), "file"))
 	}
 	progress := e.hashProgress(len(files))
+	e.ui().StartBar("Checking", len(files))
 	p := &Plan{Old: old, selected: map[string]bool{}}
 	keep := map[string]bool{} // manifest paths that must not be deleted
 	for i, f := range files {
 		progress(i)
+		e.ui().Tick(f.Rel)
 		p.selected[f.Rel] = true
 		mp := e.Cfg.ManifestPath(f.Rel)
 		keep[mp] = true
@@ -180,9 +182,11 @@ func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
 			p.Unchanged++
 			continue
 		}
-		p.Uploads = append(p.Uploads, Upload{Rel: f.Rel, ManifestPath: mp, SHA256: sum})
+		_, known := old[mp]
+		p.Uploads = append(p.Uploads, Upload{Rel: f.Rel, ManifestPath: mp, SHA256: sum, New: !known})
 	}
 	progress(len(files))
+	e.ui().EndBar()
 	for mp := range old {
 		if !keep[mp] {
 			p.Deletes = append(p.Deletes, mp)
@@ -193,28 +197,16 @@ func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
 }
 
 // hashProgress returns a func to call with the number of files checked so
-// far. Live, it rewrites one line at most every 200ms; otherwise it prints a
-// line at each tenth. Reaching n ends the line.
+// far. It prints a line at each tenth, for a log; on a terminal the bar
+// shows progress instead and it prints nothing.
 func (e *Engine) hashProgress(n int) func(done int) {
-	if n == 0 {
+	if n == 0 || e.ui().Live() {
 		return func(int) {}
 	}
-	last := time.Time{}
 	nextTenth := 1
 	return func(done int) {
-		if e.ui().Live() {
-			if done < n && time.Since(last) < 200*time.Millisecond {
-				return
-			}
-			last = time.Now()
-			e.ui().Counter("Checking files: %d/%d", done, n)
-			if done == n {
-				e.ui().Done()
-			}
-			return
-		}
 		if done == n || done*10 >= nextTenth*n {
-			e.ui().Counter("Checking files: %d/%d", done, n)
+			e.ui().Step("Checking files: %d/%d", done, n)
 			for done*10 >= nextTenth*n {
 				nextTenth++
 			}
@@ -241,16 +233,45 @@ func humanBytes(n int64) string {
 	return fmt.Sprintf("%d bytes", n)
 }
 
-// Report prints what a plan would do, without doing it.
-func (e *Engine) Report(p *Plan) {
+// counts splits the uploads into new and changed files.
+func (p *Plan) counts() (added, changed int) {
 	for _, u := range p.Uploads {
-		e.ui().Add("would upload", e.Cfg.ObjectKey(u.ManifestPath))
+		if u.New {
+			added++
+		} else {
+			changed++
+		}
 	}
-	for _, mp := range p.Deletes {
-		e.ui().Remove("would delete", e.Cfg.ObjectKey(mp)+" (only with --delete)")
+	return added, changed
+}
+
+// Report prints what a plan would do as counts, without doing it. Diff
+// lists the files.
+func (e *Engine) Report(p *Plan) {
+	added, changed := p.counts()
+	if added+changed+len(p.Deletes) > 0 {
+		e.ui().Step("%d new, %d changed, %d gone. Run ovsq diff to list them.", added, changed, len(p.Deletes))
 	}
 	e.reportSkips(p)
 	e.ui().Summary(fmt.Sprintf("%d to upload, %d to delete, %d unchanged", len(p.Uploads), len(p.Deletes), p.Unchanged), len(p.Failed) > 0)
+}
+
+// Diff lists every file that differs from the manifest: new, changed, and
+// gone from the folder (which only `run --delete` removes).
+func (e *Engine) Diff(p *Plan) {
+	for _, u := range p.Uploads {
+		if u.New {
+			e.ui().Add("new", e.Cfg.ObjectKey(u.ManifestPath))
+		} else {
+			e.ui().Change("changed", e.Cfg.ObjectKey(u.ManifestPath))
+		}
+	}
+	for _, mp := range p.Deletes {
+		e.ui().Remove("gone", e.Cfg.ObjectKey(mp))
+	}
+	e.reportSkips(p)
+	added, changed := p.counts()
+	e.ui().Summary(fmt.Sprintf("%d new, %d changed, %d gone, %d unchanged", added, changed, len(p.Deletes), p.Unchanged), len(p.Failed) > 0)
 }
 
 func (e *Engine) reportSkips(p *Plan) {
@@ -280,10 +301,11 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 	cur := maps.Clone(p.Old)
 	res := Result{Failed: len(p.Failed)}
 	e.reportSkips(p)
-	if len(p.Uploads) > 0 {
+	if len(p.Uploads) > 0 && !e.ui().Live() {
 		e.ui().Step("Uploading %s...", plural(len(p.Uploads), "file"))
 	}
 
+	e.ui().StartBar("Uploading", len(p.Uploads))
 	batch := max(e.BatchSize, 1)
 	for start := 0; start < len(p.Uploads); start += batch {
 		end := min(start+batch, len(p.Uploads))
@@ -296,7 +318,9 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 			}
 			cur[r.up.ManifestPath] = r.sha
 			res.Uploaded++
-			e.ui().Add("uploaded", e.Cfg.ObjectKey(r.up.ManifestPath))
+			if !e.ui().Barred() {
+				e.ui().Add("uploaded", e.Cfg.ObjectKey(r.up.ManifestPath))
+			}
 		}
 		if end < len(p.Uploads) {
 			if err := e.Store.Put(keepCtx, key, EncodeManifest(cur)); err != nil {
@@ -304,6 +328,8 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 			}
 		}
 	}
+
+	e.ui().EndBar()
 
 	if del && len(p.selected) == 0 && len(p.Deletes) > 0 {
 		// An empty scan against a non-empty manifest is far likelier a wrong
@@ -313,6 +339,7 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 		del = false
 	}
 	if del {
+		e.ui().StartBar("Deleting", len(p.Deletes))
 		for _, r := range e.deleteAll(ctx, p.Deletes) {
 			if r.err != nil {
 				res.Failed++
@@ -322,8 +349,11 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 			}
 			delete(cur, r.mp)
 			res.Deleted++
-			e.ui().Remove("deleted", e.Cfg.ObjectKey(r.mp))
+			if !e.ui().Barred() {
+				e.ui().Remove("deleted", e.Cfg.ObjectKey(r.mp))
+			}
 		}
+		e.ui().EndBar()
 	} else if len(p.Deletes) > 0 {
 		e.ui().Warn("Gone from the folder: %d still in the bucket. Re-run with --delete to remove them.", len(p.Deletes))
 	}
@@ -355,6 +385,7 @@ func (e *Engine) uploadBatch(ctx context.Context, ups []Upload) []uploadResult {
 	e.parallel(len(ups), func(i int) {
 		u := ups[i]
 		out[i].up = u
+		defer e.ui().Tick(u.Rel)
 		body, err := os.ReadFile(filepath.Join(e.Root, filepath.FromSlash(u.Rel)))
 		if err != nil {
 			out[i].err = err
@@ -382,6 +413,7 @@ func (e *Engine) deleteAll(ctx context.Context, mps []string) []deleteResult {
 	out := make([]deleteResult, len(mps))
 	e.parallel(len(mps), func(i int) {
 		out[i] = deleteResult{mp: mps[i], err: e.Store.Delete(ctx, e.Cfg.ObjectKey(mps[i]))}
+		e.ui().Tick(mps[i])
 	})
 	return out
 }

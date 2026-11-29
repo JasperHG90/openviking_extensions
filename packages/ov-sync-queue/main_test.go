@@ -584,3 +584,40 @@ func TestUpdateRateLimitHint(t *testing.T) {
 		t.Errorf("exit %d, stderr %q", code, errOut.String())
 	}
 }
+
+func TestDiffListsEveryChange(t *testing.T) {
+	store := fakestore.New()
+	dir := folder(t, baseConfig, map[string]string{"keep.md": "k", "edit.md": "v1", "gone.md": "g"})
+	if code, _ := ovsq(t, store, "run", "-p", dir); code != 0 {
+		t.Fatal("first run failed")
+	}
+	writeFiles(t, dir, map[string]string{"edit.md": "v2", "new.md": "n"})
+	if err := os.Remove(filepath.Join(dir, "gone.md")); err != nil {
+		t.Fatal(err)
+	}
+	store.Writes() // drains the setup run's writes
+	code, out := ovsq(t, store, "diff", "-p", dir)
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	for _, want := range []string{
+		"new JasperHG90/notes/new.md",
+		"changed JasperHG90/notes/edit.md",
+		"gone JasperHG90/notes/gone.md",
+		"1 new, 1 changed, 1 gone, 1 unchanged",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("diff lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "keep.md") {
+		t.Errorf("diff lists an unchanged file:\n%s", out)
+	}
+	if w := store.Writes(); len(w) != 0 {
+		t.Fatalf("diff wrote %v", w)
+	}
+	_, out = ovsq(t, store, "status", "-p", dir)
+	if strings.Contains(out, "new.md") || !strings.Contains(out, "1 new, 1 changed, 1 gone. Run ovsq diff") {
+		t.Errorf("status should count, not list:\n%s", out)
+	}
+}

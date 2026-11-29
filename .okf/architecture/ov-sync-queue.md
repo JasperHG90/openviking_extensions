@@ -66,10 +66,11 @@ when the object and its manifest entry are in the bucket
    once more if anything changed, then saves the cache. If the scan selected
    nothing while the manifest lists files, it refuses `--delete`. Manifest
    writes ignore Ctrl-C, so finished uploads stay recorded.
-5. `ovsq status` stops after step 3 and opens the cache read-only, so it never
-   writes.
+5. `ovsq status` and `ovsq diff` stop after step 3 and open the cache
+   read-only, so they never write. `status` counts the plan; `diff` lists
+   it, each upload marked new (not in the manifest) or changed.
 
-Every line goes through `ui.Printer`: boxes, colour and a live count on a
+Every line goes through `ui.Printer`: boxes, colour and a progress bar on a
 terminal, plain lines with the same words anywhere else. `s3store` turns S3's
 refusal codes into `ErrDenied` and an empty credential chain into `ErrNoCredentials`
 (NoSuchKey becomes `syncer.ErrNotFound`), and
@@ -99,7 +100,7 @@ with a no-list identity. It needs docker and is not a gate.
 
 ## Depicts
 
-- Entry point: `packages/ov-sync-queue/main.go` (`ovsq init`, `status`, `run`, `update`, `version`)
+- Entry point: `packages/ov-sync-queue/main.go` (`ovsq init`, `status`, `diff`, `run`, `update`, `version`)
 - Modules: `internal/config`, `internal/scan`, `internal/state`,
   `internal/syncer`, `internal/s3store`, `internal/ui`, `internal/update` under
   `packages/ov-sync-queue/`

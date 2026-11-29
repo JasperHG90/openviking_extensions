@@ -15,7 +15,8 @@ gets none of that.
 $ cd ~/notes
 $ ovsq init                          # writes ov-sync-queue.toml; set prefix and subdir
 $ eval "$(localstack token s3 local-ov-sync)"   # 15-minute S3 credentials
-$ ovsq status                        # what would change; writes nothing
+$ ovsq status                        # count what would change; writes nothing
+$ ovsq diff                          # list every file that differs from the bucket
 $ ovsq run                           # upload new and changed files
 $ ovsq run --delete                  # also remove keys whose file is gone
 $ ovsq status -p ~/other             # another folder than the current one
@@ -146,9 +147,10 @@ sets the first three for 15 minutes.
 ## Output
 
 On a terminal `ovsq` draws boxes and colour, Typer style: a panel saying
-where the files go, a line per step (scanning, reading the manifest, a live
-count while it checks files), a `+` or `-` per upload or delete, and a
-closing summary. Errors come in a red panel with what to do about them.
+where the files go, a line per step (scanning, reading the manifest), a
+progress bar while it checks, uploads and deletes files, and a closing
+summary. Piped, it prints a line per upload or delete, and a count at each
+tenth while checking. Errors come in a red panel with what to do about them.
 Piped or redirected, or with `NO_COLOR` set, it prints the same words as
 plain lines.
 

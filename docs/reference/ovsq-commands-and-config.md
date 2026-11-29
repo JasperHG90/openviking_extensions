@@ -25,7 +25,8 @@ to OpenViking.
 | Command | What it does |
 |---|---|
 | `ovsq init [-p FOLDER]` | Writes a starter `ov-sync-queue.toml`. Refuses when one exists. |
-| `ovsq status [-p FOLDER]` | Prints where the files go, then what the next run would upload and delete. Writes nothing, not even the local cache. |
+| `ovsq status [-p FOLDER]` | Prints where the files go, then counts what the next run would do: new, changed and gone files, and the closing `N to upload, N to delete, N unchanged`. Writes nothing, not even the local cache. |
+| `ovsq diff [-p FOLDER]` | Lists every file that differs from the bucket's manifest: `new` (not synced yet), `changed` (synced, but its content differs) and `gone` (synced, but no longer in the folder; only `run --delete` removes it), then `N new, N changed, N gone, N unchanged`. Writes nothing. |
 | `ovsq run [-p FOLDER] [--delete]` | Uploads new and changed files and writes the manifest. Without `--delete`, it reports files gone from the folder; with it, it removes their keys. When the scan selects no files at all, `--delete` removes nothing and the run exits 1, since that is likelier a wrong folder than an emptied one. With a `subdir`, it also refuses (exit 1) a manifest that lists files outside that subdir: another folder writes it too, and `--delete` would remove that folder's files. |
 | `ovsq update [--check] [--version V]` | Replaces the running `ovsq` with the newest release (or release `V`) for this OS and CPU, after checking it against the release's `SHA256SUMS`. With `--check`, only says whether a newer release exists; it does not take `--version`. A source build (version `dev`) refuses without `--version` (exit 2). `GITHUB_TOKEN`, when set, lifts GitHub's limit of 60 API requests an hour. Exits 1 when GitHub cannot be reached, the release has no build for this machine, the checksum does not match, or the binary's folder is not writable. |
 | `ovsq version` | Prints `ovsq` and its version: the release's, or `dev` for a source build. `--version` does the same. |
@@ -35,7 +36,9 @@ to OpenViking.
 folder. It may be a symlink. A bare folder argument (`ovsq status DIR`)
 still works; passing both is an error.
 
-On a terminal the output is styled: boxes, colour and a live count. Piped,
+On a terminal the output is styled: boxes, colour, and a progress bar while
+it checks, uploads and deletes files. Piped, it prints a line per upload or
+delete, and a count at each tenth while checking. Piped,
 redirected, or with `NO_COLOR` set, it is plain lines with the same words.
 
 ## Exit codes

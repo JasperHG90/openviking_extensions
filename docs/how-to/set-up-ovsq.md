@@ -114,15 +114,16 @@ and delete under your prefix works the same way through those variables.
 ### 4. Sync
 
 ```console
-$ ovsq status                    # what would change; writes nothing
+$ ovsq status                    # count what would change; writes nothing
+$ ovsq diff                      # list every file that differs from the bucket
 $ ovsq run                       # upload new and changed files
 $ ovsq run --delete              # also remove files you deleted locally
 $ ovsq status -p ~/other/folder  # another folder than the current one
 ```
 
 Each command first prints where the files go, then what it is doing:
-scanning, reading the manifest, a count while it checks files, and each
-upload. The first run hashes every file, so a big folder takes a while;
+scanning, reading the manifest, and a progress bar while it checks and
+uploads files. The first run hashes every file, so a big folder takes a while;
 later runs skip files whose size and modification time have not changed.
 
 ## Check it worked

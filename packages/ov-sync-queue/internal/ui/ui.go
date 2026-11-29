@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/term"
@@ -19,6 +21,17 @@ type Printer struct {
 	styled bool
 	r      *lipgloss.Renderer
 	cols   int // the terminal's width, or 0 when unknown
+
+	mu  sync.Mutex // guards bar and every write while a bar is up
+	bar *bar
+}
+
+// bar is a progress bar on the last line of a terminal.
+type bar struct {
+	label       string
+	done, total int
+	current     string
+	drawn       time.Time
 }
 
 // New returns a Printer for w, styled when w is a terminal and NO_COLOR is
@@ -106,49 +119,137 @@ func (p *Printer) Panel(title string, rows [][2]string) {
 	fmt.Fprintln(p.w, p.box(title, cyan, strings.Join(lines, "\n")))
 }
 
+// println writes one line. While a bar is up it clears the bar first and
+// draws it again after, so lines scroll above it.
+func (p *Printer) println(s string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bar == nil {
+		fmt.Fprintln(p.w, s)
+		return
+	}
+	fmt.Fprint(p.w, "\r\x1b[K"+s+"\n")
+	p.drawBar()
+}
+
+// StartBar shows a progress bar for total items, on a terminal only.
+func (p *Printer) StartBar(label string, total int) {
+	if !p.styled || total == 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bar = &bar{label: label, total: total}
+	p.drawBar()
+}
+
+// Tick counts one item done and names it. Safe from several goroutines. It
+// redraws at most every 100ms.
+func (p *Printer) Tick(current string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bar == nil {
+		return
+	}
+	p.bar.done++
+	p.bar.current = current
+	if p.bar.done == p.bar.total || time.Since(p.bar.drawn) >= 100*time.Millisecond {
+		p.drawBar()
+	}
+}
+
+// EndBar draws the bar full and leaves it as a finished line.
+func (p *Printer) EndBar() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.bar == nil {
+		return
+	}
+	p.bar.current = ""
+	p.drawBar()
+	fmt.Fprintln(p.w)
+	p.bar = nil
+}
+
+// Barred reports whether a bar is up, standing in for per-item lines.
+func (p *Printer) Barred() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.bar != nil
+}
+
+// drawBar redraws the bar line. The caller holds p.mu.
+func (p *Printer) drawBar() {
+	b := p.bar
+	b.drawn = time.Now()
+	count := fmt.Sprintf("%d/%d", b.done, b.total)
+	cols := 80
+	if p.cols > 0 {
+		cols = p.cols
+	}
+	// A line wider than the terminal wraps, and redrawing then clears only
+	// its last row: shrink the bar to fit, or drop it on a tiny terminal.
+	width := min(30, cols-(2+10+2+len(count))-1)
+	if width < 5 {
+		width = 0
+	}
+	filled := min(width, width*b.done/b.total)
+	line := p.style().Foreground(grey).Render("• ") + fmt.Sprintf("%-10s", b.label) +
+		p.style().Foreground(cyan).Render(strings.Repeat("━", filled)) +
+		p.style().Foreground(grey).Render(strings.Repeat("─", width-filled)) +
+		"  " + p.style().Bold(true).Render(count)
+	if b.current != "" {
+		room := cols - (2 + 10 + width + 2 + len(count) + 2) - 1
+		if room >= 8 {
+			line += "  " + p.style().Foreground(grey).Render(truncLeft(b.current, room))
+		}
+	}
+	fmt.Fprint(p.w, "\r\x1b[K"+line)
+}
+
+// truncLeft keeps the end of s, the part of a path that names the file, in
+// at most room columns, cutting whole characters and marking the cut with …
+func truncLeft(s string, room int) string {
+	if lipgloss.Width(s) <= room {
+		return s
+	}
+	r := []rune(s)
+	for i := range r {
+		if tail := string(r[i:]); lipgloss.Width(tail) <= room-1 {
+			return "…" + tail
+		}
+	}
+	return "…"
+}
+
 // Step prints one thing ovsq is doing.
 func (p *Printer) Step(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if p.styled {
 		msg = p.style().Foreground(grey).Render("• ") + msg
 	}
-	fmt.Fprintln(p.w, msg)
+	p.println(msg)
 }
 
-// Counter rewrites one line in place, for a running count. Call Done to end
-// the line. Plain, it prints whole lines.
-func (p *Printer) Counter(format string, args ...any) {
-	msg := fmt.Sprintf(format, args...)
-	if p.styled {
-		fmt.Fprint(p.w, "\r"+p.style().Foreground(grey).Render("• ")+msg)
-		return
-	}
-	fmt.Fprintln(p.w, msg)
-}
-
-// Done ends a Counter line.
-func (p *Printer) Done() {
-	if p.styled {
-		fmt.Fprintln(p.w)
-	}
-}
-
-// Live reports whether Counter rewrites its line.
+// Live reports whether the Printer can draw a progress bar.
 func (p *Printer) Live() bool { return p.styled }
 
-// Add prints a key that is (or would be) uploaded.
+// Add prints a key that is new or uploaded.
 func (p *Printer) Add(verb, key string) { p.mark("+", green, verb, key) }
 
-// Remove prints a key that is (or would be) deleted.
+// Change prints a key whose file changed.
+func (p *Printer) Change(verb, key string) { p.mark("~", yellow, verb, key) }
+
+// Remove prints a key that is gone or deleted.
 func (p *Printer) Remove(verb, key string) { p.mark("-", red, verb, key) }
 
 func (p *Printer) mark(sign string, colour lipgloss.Color, verb, key string) {
 	if p.styled {
-		fmt.Fprintln(p.w, "  "+p.style().Foreground(colour).Bold(true).Render(sign)+" "+
-			p.style().Foreground(grey).Render(verb)+" "+key)
+		p.println("  " + p.style().Foreground(colour).Bold(true).Render(sign) + " " +
+			p.style().Foreground(grey).Render(fmt.Sprintf("%-8s", verb)) + " " + key)
 		return
 	}
-	fmt.Fprintln(p.w, verb+" "+key)
+	p.println(verb + " " + key)
 }
 
 // Warn prints something the user should look at that did not fail the run.
@@ -157,17 +258,17 @@ func (p *Printer) Warn(format string, args ...any) {
 	if p.styled {
 		msg = p.style().Foreground(yellow).Render("! ") + msg
 	}
-	fmt.Fprintln(p.w, msg)
+	p.println(msg)
 }
 
 // Fail prints one failure inside a run, which carries on.
 func (p *Printer) Fail(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
 	if p.styled {
-		fmt.Fprintln(p.w, "  "+p.style().Foreground(red).Bold(true).Render("✗")+" "+msg)
+		p.println("  " + p.style().Foreground(red).Bold(true).Render("✗") + " " + msg)
 		return
 	}
-	fmt.Fprintln(p.w, "error: "+msg)
+	p.println("error: " + msg)
 }
 
 // Summary prints the closing counts: green when nothing failed, red when
