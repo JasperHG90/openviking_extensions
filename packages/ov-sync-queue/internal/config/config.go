@@ -73,7 +73,7 @@ func Default() Config {
 			Bucket:   "ov-sync",
 			Endpoint: "https://s3.lab.orangecluster.nl",
 			Region:   "us-east-1",
-			Source:   "local",
+			Source:   "", // Validate fills it from the subdir
 		},
 		Sync: Sync{
 			IncludeExtensions: []string{
@@ -90,7 +90,20 @@ func Default() Config {
 var (
 	prefixPart = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 	sourceRe   = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+	notSource  = regexp.MustCompile(`[^A-Za-z0-9-]+`)
 )
+
+// DefaultSource is the source an unset target.source gets: the subdir with
+// every run of other characters made a dash ("client_rituals" becomes
+// "client-rituals", "notes/2026" becomes "notes-2026"), or "local" with no
+// subdir. Folders that share a prefix need different subdirs anyway, so
+// this gives each its own manifest without a second name to pick.
+func DefaultSource(subdir string) string {
+	if s := strings.Trim(notSource.ReplaceAllString(subdir, "-"), "-"); s != "" {
+		return s
+	}
+	return "local"
+}
 
 // Load reads root/ov-sync-queue.toml over the defaults, applies OVSQ_
 // overrides from env, and validates the result. A missing file is an error:
@@ -100,7 +113,7 @@ func Load(root string, env []string) (Config, error) {
 	file := filepath.Join(root, FileName)
 	meta, err := toml.DecodeFile(file, &cfg)
 	if errors.Is(err, os.ErrNotExist) {
-		return cfg, fmt.Errorf("%s not found: run `ovsq init %s` to write one", file, root)
+		return cfg, fmt.Errorf("no %s in %s: run `ovsq init -p %s` to write one", FileName, root, root)
 	}
 	if err != nil {
 		return cfg, fmt.Errorf("%s: %w", file, err)
@@ -139,6 +152,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("target.subdir %q is under _state/, which holds manifests and never reaches OpenViking", t.Subdir)
 		}
 		t.Subdir = clean
+	}
+	if t.Source == "" {
+		t.Source = DefaultSource(t.Subdir)
 	}
 	if !sourceRe.MatchString(t.Source) {
 		return fmt.Errorf("target.source %q may hold only letters, digits and dashes", t.Source)
@@ -227,14 +243,23 @@ const Starter = `# ovsq config. Every key can be overridden by OVSQ_<SECTION>__<
 bucket = "ov-sync"
 endpoint = "https://s3.lab.orangecluster.nl"
 region = "us-east-1"
-# <owner>/<name>. ov-sync-consumer maps it to a viking:// folder; a prefix
-# missing from its prefix map reaches the bucket and goes no further.
+# A file at <this folder>/a/b.md goes to <bucket>/<prefix>/<subdir>/a/b.md.
+#
+# prefix: the area of the bucket you write to, <owner>/<name>. Your S3
+#   credentials must allow it, and ov-sync-consumer maps it to one viking://
+#   folder; a prefix it has no mapping for reaches the bucket and goes no
+#   further. In the lab use "JasperHG90/local", which lands in
+#   viking://user/jasper/resources/local/.
 prefix = ""
-# Optional folder under the prefix that files land in.
+# subdir: the folder under the prefix for this folder's files, so several
+#   folders can share one prefix. "notes" lands in .../resources/local/notes/.
+#   Give every folder that shares a prefix a different subdir.
 subdir = ""
-# Names this folder's manifest, <prefix>/_state/ovsq-<source>.json. Give each
-# folder that syncs into one prefix its own source.
-source = "local"
+# source: names this folder's manifest, the record of what it uploaded
+#   (<prefix>/_state/ovsq-<source>.json). Leave it empty: it defaults to the
+#   subdir with other characters made dashes ("client_rituals" gives
+#   "client-rituals"), or "local" with no subdir.
+source = ""
 
 [sync]
 include_folders = []          # e.g. ["docs", ".okf"]; empty means everything

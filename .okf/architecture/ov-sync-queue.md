@@ -13,6 +13,7 @@ sources:
   - resource: "packages/ov-sync-queue/internal/state/state.go"
   - resource: "packages/ov-sync-queue/internal/syncer/syncer.go"
   - resource: "packages/ov-sync-queue/internal/s3store/s3store.go"
+  - resource: "packages/ov-sync-queue/internal/ui/ui.go"
 ---
 
 # ov-sync-queue: a local folder into the ov-sync bucket
@@ -46,7 +47,11 @@ when the object and its manifest entry are in the bucket
 ## One run
 
 1. `config.Load` reads the TOML over defaults, applies `OVSQ_<SECTION>__<KEY>`
-   overrides and refuses a prefix that is not `<owner>/<name>`.
+   overrides and refuses a prefix that is not `<owner>/<name>`. An empty
+   `source` becomes the subdir with other characters made dashes, or
+   `local`.
+   `main` then checks the credential chain found a key (`s3store.CheckCredentials`)
+   and prints a panel saying where the files go.
 2. `scan.Select` walks the include folders (or `git ls-files` with
    `git_tracked_only`) and drops excluded folders, globs, wrong extensions,
    `_state/` and ovsq's own two files.
@@ -63,6 +68,12 @@ when the object and its manifest entry are in the bucket
 5. `ovsq status` stops after step 3 and opens the cache read-only, so it never
    writes.
 
+Every line goes through `ui.Printer`: boxes, colour and a live count on a
+terminal, plain lines with the same words anywhere else. `s3store` turns S3's
+refusal codes into `ErrDenied` and an empty credential chain into `ErrNoCredentials`
+(NoSuchKey becomes `syncer.ErrNotFound`), and
+`main` prints each with what to do about it.
+
 ## Invariants
 
 | Must stay true | Enforced by |
@@ -74,6 +85,7 @@ when the object and its manifest entry are in the bucket
 | `manifest.json`, the CI action's file, is never written | `TestRunUploadsAndWritesManifest` |
 | A lost cache costs no upload | `TestRunUnchangedUploadsNothing` |
 | `status` writes nothing | `TestStatusWritesNothing` |
+| A folder with a subdir never runs on a manifest holding another folder's files | `TestSharedManifestIsRefused` |
 | No multipart upload; files over 16 MiB are skipped | `TestRunSkipsLargeFiles`, `TestS3Store` |
 
 `packages/ov-sync-queue/e2e/run.sh` runs the binary against a real SeaweedFS
@@ -83,5 +95,6 @@ with a no-list identity. It needs docker and is not a gate.
 
 - Entry point: `packages/ov-sync-queue/main.go` (`ovsq init`, `status`, `run`, `version`)
 - Modules: `internal/config`, `internal/scan`, `internal/state`,
-  `internal/syncer`, `internal/s3store` under `packages/ov-sync-queue/`
+  `internal/syncer`, `internal/s3store`, `internal/ui` under
+  `packages/ov-sync-queue/`
 - Invariants: the table above

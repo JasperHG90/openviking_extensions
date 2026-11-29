@@ -24,17 +24,23 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/config"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/scan"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/state"
+	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/ui"
 )
 
 // MaxFileSize is the largest file ovsq uploads. minio-go switches to a
 // multipart upload above 16 MiB, which was never tried against SeaweedFS
 // (spike ov-sync-go/1), and OpenViking refuses files over 8 MB anyway.
 const MaxFileSize = 16 << 20
+
+// ErrSharedManifest means another folder writes the same manifest.
+var ErrSharedManifest = errors.New("this manifest holds another folder's files")
 
 // ErrNotFound is what Store.Get returns for a missing key.
 var ErrNotFound = errors.New("key not found")
@@ -80,10 +86,15 @@ type Engine struct {
 	BatchSize int
 	// Workers is how many requests run at once.
 	Workers int
+	// UI prints the output; nil prints plain lines to Out.
+	UI *ui.Printer
 }
 
-func (e *Engine) printf(format string, args ...any) {
-	fmt.Fprintf(e.Out, format+"\n", args...)
+func (e *Engine) ui() *ui.Printer {
+	if e.UI == nil {
+		e.UI = ui.Plain(e.Out)
+	}
+	return e.UI
 }
 
 // ReadManifest returns the manifest, or an empty one when it does not exist.
@@ -113,19 +124,46 @@ func EncodeManifest(m Manifest) []byte {
 	return buf.Bytes()
 }
 
-// Prepare scans the root and compares it with the manifest.
+// Prepare scans the root and compares it with the manifest, saying what it
+// is doing as it goes: a big folder takes a while to hash the first time.
 func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
+	e.ui().Step("Scanning the folder...")
 	files, err := scan.Select(e.Root, e.Cfg.Sync)
 	if err != nil {
 		return nil, err
 	}
-	old, err := ReadManifest(ctx, e.Store, e.Cfg.ManifestKey())
+	var total int64
+	for _, f := range files {
+		total += f.Size
+	}
+	e.ui().Step("Found %s matching the config (%s).", plural(len(files), "file"), humanBytes(total))
+	key := e.Cfg.ManifestKey()
+	e.ui().Step("Reading the manifest %s/%s...", e.Cfg.Target.Bucket, key)
+	old, err := ReadManifest(ctx, e.Store, key)
 	if err != nil {
 		return nil, err
 	}
+	// With a subdir, everything this folder ever synced sits under it. An
+	// entry elsewhere means another folder writes this manifest too, and
+	// --delete would remove its files.
+	if sub := e.Cfg.Target.Subdir; sub != "" {
+		for mp := range old {
+			if !strings.HasPrefix(mp, sub+"/") {
+				return nil, fmt.Errorf("%w: %s lists %s, outside subdir %s; give this folder its own target.source",
+					ErrSharedManifest, key, mp, sub)
+			}
+		}
+	}
+	if len(old) == 0 {
+		e.ui().Step("No files synced from this folder yet.")
+	} else {
+		e.ui().Step("The manifest lists %s synced earlier.", plural(len(old), "file"))
+	}
+	progress := e.hashProgress(len(files))
 	p := &Plan{Old: old, selected: map[string]bool{}}
 	keep := map[string]bool{} // manifest paths that must not be deleted
-	for _, f := range files {
+	for i, f := range files {
+		progress(i)
 		p.selected[f.Rel] = true
 		mp := e.Cfg.ManifestPath(f.Rel)
 		keep[mp] = true
@@ -144,6 +182,7 @@ func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
 		}
 		p.Uploads = append(p.Uploads, Upload{Rel: f.Rel, ManifestPath: mp, SHA256: sum})
 	}
+	progress(len(files))
 	for mp := range old {
 		if !keep[mp] {
 			p.Deletes = append(p.Deletes, mp)
@@ -153,30 +192,81 @@ func (e *Engine) Prepare(ctx context.Context) (*Plan, error) {
 	return p, nil
 }
 
+// hashProgress returns a func to call with the number of files checked so
+// far. Live, it rewrites one line at most every 200ms; otherwise it prints a
+// line at each tenth. Reaching n ends the line.
+func (e *Engine) hashProgress(n int) func(done int) {
+	if n == 0 {
+		return func(int) {}
+	}
+	last := time.Time{}
+	nextTenth := 1
+	return func(done int) {
+		if e.ui().Live() {
+			if done < n && time.Since(last) < 200*time.Millisecond {
+				return
+			}
+			last = time.Now()
+			e.ui().Counter("Checking files: %d/%d", done, n)
+			if done == n {
+				e.ui().Done()
+			}
+			return
+		}
+		if done == n || done*10 >= nextTenth*n {
+			e.ui().Counter("Checking files: %d/%d", done, n)
+			for done*10 >= nextTenth*n {
+				nextTenth++
+			}
+		}
+	}
+}
+
+func plural(n int, noun string) string {
+	if n == 1 {
+		return "1 " + noun
+	}
+	return fmt.Sprintf("%d %ss", n, noun)
+}
+
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
 // Report prints what a plan would do, without doing it.
 func (e *Engine) Report(p *Plan) {
 	for _, u := range p.Uploads {
-		e.printf("would upload %s", e.Cfg.ObjectKey(u.ManifestPath))
+		e.ui().Add("would upload", e.Cfg.ObjectKey(u.ManifestPath))
 	}
 	for _, mp := range p.Deletes {
-		e.printf("would delete %s (only with --delete)", e.Cfg.ObjectKey(mp))
+		e.ui().Remove("would delete", e.Cfg.ObjectKey(mp)+" (only with --delete)")
 	}
 	e.reportSkips(p)
-	e.printf("%d to upload, %d to delete, %d unchanged", len(p.Uploads), len(p.Deletes), p.Unchanged)
+	e.ui().Summary(fmt.Sprintf("%d to upload, %d to delete, %d unchanged", len(p.Uploads), len(p.Deletes), p.Unchanged), len(p.Failed) > 0)
 }
 
 func (e *Engine) reportSkips(p *Plan) {
 	for _, rel := range p.Skipped {
-		e.printf("skipped %s: over the %d MiB limit", rel, MaxFileSize>>20)
+		e.ui().Warn("skipped %s: over the %d MiB limit", rel, MaxFileSize>>20)
 	}
 	for _, rel := range p.Failed {
-		e.printf("error: could not read %s", rel)
+		e.ui().Fail("could not read %s", rel)
 	}
 }
 
 // Result counts what a run did.
 type Result struct {
 	Uploaded, Deleted, Failed int
+	// LastErr is the last per-file error, so the caller can say what to do.
+	LastErr error
 }
 
 // Run carries out a plan. With del, it removes keys whose file is gone;
@@ -190,6 +280,9 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 	cur := maps.Clone(p.Old)
 	res := Result{Failed: len(p.Failed)}
 	e.reportSkips(p)
+	if len(p.Uploads) > 0 {
+		e.ui().Step("Uploading %s...", plural(len(p.Uploads), "file"))
+	}
 
 	batch := max(e.BatchSize, 1)
 	for start := 0; start < len(p.Uploads); start += batch {
@@ -197,16 +290,17 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 		for _, r := range e.uploadBatch(ctx, p.Uploads[start:end]) {
 			if r.err != nil {
 				res.Failed++
-				e.printf("error: upload of %s failed: %v", r.up.Rel, r.err)
+				res.LastErr = r.err
+				e.ui().Fail("upload of %s failed: %v", r.up.Rel, r.err)
 				continue
 			}
 			cur[r.up.ManifestPath] = r.sha
 			res.Uploaded++
-			e.printf("uploaded %s", e.Cfg.ObjectKey(r.up.ManifestPath))
+			e.ui().Add("uploaded", e.Cfg.ObjectKey(r.up.ManifestPath))
 		}
 		if end < len(p.Uploads) {
 			if err := e.Store.Put(keepCtx, key, EncodeManifest(cur)); err != nil {
-				e.printf("error: writing the manifest checkpoint failed: %v", err)
+				e.ui().Fail("writing the manifest checkpoint failed: %v", err)
 			}
 		}
 	}
@@ -215,38 +309,37 @@ func (e *Engine) Run(ctx context.Context, p *Plan, del bool) Result {
 		// An empty scan against a non-empty manifest is far likelier a wrong
 		// folder or config than a folder emptied on purpose.
 		res.Failed++
-		e.printf("error: no files selected, so --delete would remove all %d synced keys; refusing. Check the folder and sync.include_folders.", len(p.Deletes))
+		e.ui().Fail("no files selected, so --delete would remove all %d synced keys; refusing. Check the folder and sync.include_folders.", len(p.Deletes))
 		del = false
 	}
 	if del {
 		for _, r := range e.deleteAll(ctx, p.Deletes) {
 			if r.err != nil {
 				res.Failed++
-				e.printf("error: delete of %s failed: %v", e.Cfg.ObjectKey(r.mp), r.err)
+				res.LastErr = r.err
+				e.ui().Fail("delete of %s failed: %v", e.Cfg.ObjectKey(r.mp), r.err)
 				continue
 			}
 			delete(cur, r.mp)
 			res.Deleted++
-			e.printf("deleted %s", e.Cfg.ObjectKey(r.mp))
+			e.ui().Remove("deleted", e.Cfg.ObjectKey(r.mp))
 		}
 	} else if len(p.Deletes) > 0 {
-		e.printf("Gone from the folder: %d still in the bucket. Re-run with --delete to remove them.", len(p.Deletes))
+		e.ui().Warn("Gone from the folder: %d still in the bucket. Re-run with --delete to remove them.", len(p.Deletes))
 	}
 
-	toDelete := 0
-	if del {
-		toDelete = len(p.Deletes)
-	}
-	e.printf("%d to upload, %d to delete, %d failed", len(p.Uploads), toDelete, res.Failed)
 	if !maps.Equal(cur, p.Old) {
 		if err := e.Store.Put(keepCtx, key, EncodeManifest(cur)); err != nil {
 			res.Failed++
-			e.printf("error: writing the manifest failed: %v", err)
+			res.LastErr = err
+			e.ui().Fail("writing the manifest failed: %v", err)
 		}
 	}
 	if err := e.Cache.Save(p.selected); err != nil {
-		e.printf("warning: saving the local cache failed: %v", err)
+		e.ui().Warn("warning: saving the local cache failed: %v", err)
 	}
+	// Last, so it counts a failed manifest write too.
+	e.ui().Summary(fmt.Sprintf("%d uploaded, %d deleted, %d failed", res.Uploaded, res.Deleted, res.Failed), res.Failed > 0)
 	return res
 }
 

@@ -7,6 +7,7 @@ sources:
   - resource: packages/ov-sync-queue/internal/scan/scan.go
   - resource: packages/ov-sync-queue/internal/syncer/syncer.go
   - resource: packages/ov-sync-queue/internal/s3store/s3store.go
+  - resource: packages/ov-sync-queue/internal/ui/ui.go
 ---
 
 # ovsq commands and config
@@ -22,12 +23,18 @@ to OpenViking.
 
 | Command | What it does |
 |---|---|
-| `ovsq init [FOLDER]` | Writes a starter `ov-sync-queue.toml`. Refuses when one exists. |
-| `ovsq status [FOLDER]` | Prints what the next run would upload and delete. Writes nothing, not even the local cache. |
+| `ovsq init [-p FOLDER]` | Writes a starter `ov-sync-queue.toml`. Refuses when one exists. |
+| `ovsq status [-p FOLDER]` | Prints where the files go, then what the next run would upload and delete. Writes nothing, not even the local cache. |
+| `ovsq run [-p FOLDER] [--delete]` | Uploads new and changed files and writes the manifest. Without `--delete`, it reports files gone from the folder; with it, it removes their keys. When the scan selects no files at all, `--delete` removes nothing and the run exits 1, since that is likelier a wrong folder than an emptied one. With a `subdir`, it also refuses (exit 1) a manifest that lists files outside that subdir: another folder writes it too, and `--delete` would remove that folder's files. |
 | `ovsq version` | Prints `ovsq` and its version: the release's, or `dev` for a source build. `--version` does the same. |
-| `ovsq run [FOLDER] [--delete]` | Uploads new and changed files and writes the manifest. Without `--delete`, it reports files gone from the folder; with it, it removes their keys. When the scan selects no files at all, `--delete` removes nothing and the run exits 1, since that is likelier a wrong folder than an emptied one. |
+| `ovsq --help` | Prints the commands, options, where files go, credentials and exit codes. |
 
-`FOLDER` defaults to the current folder and may be a symlink. Flags may come before or after it.
+`-p` (or `--path`) names the folder; without it, `ovsq` uses the current
+folder. It may be a symlink. A bare folder argument (`ovsq status DIR`)
+still works; passing both is an error.
+
+On a terminal the output is styled: boxes, colour and a live count. Piped,
+redirected, or with `NO_COLOR` set, it is plain lines with the same words.
 
 ## Exit codes
 
@@ -35,7 +42,7 @@ to OpenViking.
 |---|---|
 | 0 | Every file synced (skipped large files do not count as failures). |
 | 1 | An upload, delete, hash or manifest write failed (re-run to retry exactly those), or the run could not start: the folder or an `include_folders` entry is missing, `git ls-files` failed, the manifest could not be read, or `--delete` was refused because no files were selected. |
-| 2 | A usage or config file error: unknown command, bad or unknown key, missing `ov-sync-queue.toml`. |
+| 2 | A usage, config or credentials error: unknown command, bad or unknown key, missing `ov-sync-queue.toml`, a `-p` that is not a folder, or no S3 credentials at all. |
 
 ## Config keys
 
@@ -48,7 +55,7 @@ to OpenViking.
 | `target.region` | `"us-east-1"` | Sent with every request. |
 | `target.prefix` | none, required | `<owner>/<name>`: the two-part key ov-sync-consumer maps to a `viking://` folder. |
 | `target.subdir` | `""` | Folder under the prefix that files land in. May not be under `_state/`. |
-| `target.source` | `"local"` | Letters, digits and dashes. Names the manifest `<prefix>/_state/ovsq-<source>.json`. |
+| `target.source` | `""` | Letters, digits and dashes. Names the manifest `<prefix>/_state/ovsq-<source>.json`. Empty means the subdir with every run of other characters made a dash (`client_rituals` gives `client-rituals`), or `local` with no subdir. |
 | `sync.include_folders` | `[]` | Folders under the root to sync; empty means all. A missing one is an error. |
 | `sync.include_extensions` | `.md .txt .csv .json .yaml .yml .toml .html .png .jpg .jpeg .gif .webp` | Extensions to sync, case-insensitive; empty means all. |
 | `sync.exclude_folders` | `.git .obsidian .trash .venv __pycache__ node_modules` | Folder names skipped at any depth. |
@@ -64,7 +71,8 @@ over 16 MiB (reported as `skipped`).
 | Variable | Meaning |
 |---|---|
 | `OVSQ_<SECTION>__<KEY>` | Overrides a config key, e.g. `OVSQ_TARGET__PREFIX`. Lists take a JSON array, booleans `true` or `false`. |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | S3 credentials, tried first. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | S3 credentials, tried first. `localstack token s3 local-ov-sync` prints all three. |
+| `NO_COLOR` | Any value turns off boxes and colour. |
 | `MINIO_ROOT_USER`, `MINIO_ROOT_PASSWORD` | Tried second. |
 | `AWS_PROFILE`, `AWS_SHARED_CREDENTIALS_FILE` | The shared credentials file, tried last. |
 

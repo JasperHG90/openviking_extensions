@@ -45,7 +45,9 @@ queue, `ov-sync-consumer`, OpenViking) lives in JasperHG90/localstack.
 `ovsq` has `init`, `status`, `run` and `version`, and the release workflow
 ships it as stamped static binaries
 ([ADR 0005](decisions/0005-ship-ovsq-as-stamped-static-binaries-from-the-release-workflow.md));
-`watch` is not built. Reaching
-OpenViking still needs each prefix added to the consumer's prefix map and a
-write credential, both outside this repo. The other packages have no
+`watch` is not built. In the lab it writes with 15-minute credentials from
+`localstack token s3 local-ov-sync`, under the one prefix that role allows,
+`JasperHG90/local`, and each folder picks its place with `subdir`. On a
+terminal its output is styled
+([ADR 0006](decisions/0006-ovsq-styles-its-output-only-on-a-terminal.md)). The other packages have no
 architecture pages or decision records yet.

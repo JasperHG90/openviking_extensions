@@ -9,40 +9,54 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/config"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/s3store"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/scan"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/state"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/syncer"
+	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/ui"
 )
 
-const usage = `ovsq mirrors a local folder into one prefix of the ov-sync bucket, where
-ov-sync-consumer picks each change up from a queue and writes it to OpenViking.
+const (
+	usageLine = "ovsq COMMAND [-p FOLDER] [OPTIONS]"
+	intro     = `Mirror a local folder into the ov-sync bucket. ov-sync-consumer takes
+each change from a queue and writes it to OpenViking.`
+)
 
-Usage:
-  ovsq init   [FOLDER]            write a starter ov-sync-queue.toml
-  ovsq status [FOLDER]            show what the next run would do; writes nothing
-  ovsq run    [FOLDER] [--delete] upload what changed; --delete also removes
-                                  keys whose file is gone
-  ovsq version                    print the version (or --version)
-
-FOLDER defaults to the current folder and must hold ov-sync-queue.toml (except
-for init). Every config key can be overridden by OVSQ_<SECTION>__<KEY>, e.g.
-OVSQ_TARGET__PREFIX=JasperHG90/notes.
-
-S3 credentials come from AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
-AWS_SESSION_TOKEN, then MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, then the AWS
-shared credentials file (AWS_PROFILE picks the profile).
-
-Exit status: 0 when every file synced; 1 when an upload, delete or manifest
-write failed (re-run to retry exactly those), the folder, an include folder,
-git or the manifest could not be read, or --delete was refused because no
-files were selected; 2 on a usage or config file error.
-`
+var helpSections = []ui.Section{
+	{Title: "Commands", Rows: [][2]string{
+		{"init", "write a starter ov-sync-queue.toml in the folder"},
+		{"status", "show what the next run would do; writes nothing"},
+		{"run", "upload what changed"},
+		{"version", "print the version (or --version)"},
+	}},
+	{Title: "Options", Rows: [][2]string{
+		{"-p, --path FOLDER", "the folder to sync; default: the current folder"},
+		{"--delete", "run only: also remove bucket keys whose file is gone"},
+		{"-h, --help", "show this help"},
+	}},
+	{Title: "Where files go", Rows: [][2]string{
+		{"prefix", "the area of the bucket you may write, <owner>/<name>. In the lab:\nJasperHG90/local, which lands in viking://user/jasper/resources/local/"},
+		{"subdir", "this folder's place under the prefix, so folders can share one"},
+		{"source", "names this folder's manifest; leave it empty to use the subdir"},
+	}, Text: `FOLDER/a/b.md goes to <bucket>/<prefix>/<subdir>/a/b.md. Set the keys in
+FOLDER/ov-sync-queue.toml, or override one with OVSQ_<SECTION>__<KEY>.`},
+	{Title: "Credentials", Text: `AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN; then
+MINIO_ROOT_USER and MINIO_ROOT_PASSWORD; then ~/.aws/credentials
+(AWS_PROFILE). In the lab, mint 15-minute ones:
+  eval "$(localstack token s3 local-ov-sync)"`},
+	{Title: "Exit status", Rows: [][2]string{
+		{"0", "every file synced"},
+		{"1", "an upload, delete or manifest write failed (re-run to retry\nthose), the manifest could not be read, or --delete was refused"},
+		{"2", "a usage or config error, or no credentials at all"},
+	}},
+}
 
 // version is stamped by the release build (-ldflags "-X main.version=1.2.3").
 var version = "dev"
@@ -57,15 +71,56 @@ func main() {
 type storeFactory func(cfg config.Config) (syncer.Store, error)
 
 func s3Factory(cfg config.Config) (syncer.Store, error) {
-	return s3store.New(cfg.Target.Endpoint, cfg.Target.Region, cfg.Target.Bucket, s3store.Credentials())
+	creds := s3store.Credentials()
+	if err := s3store.CheckCredentials(creds); err != nil {
+		return nil, err
+	}
+	return s3store.New(cfg.Target.Endpoint, cfg.Target.Region, cfg.Target.Bucket, creds)
+}
+
+func isNetErr(err error) bool {
+	var op *net.OpError
+	var dns *net.DNSError
+	return errors.As(err, &op) || errors.As(err, &dns)
+}
+
+// hint says what to do about a credentials error, or "".
+func hint(err error, cfg config.Config) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, syncer.ErrSharedManifest):
+		return "two folders sync into one manifest. Set target.source in this folder's\n" +
+			"ov-sync-queue.toml to a name no other folder on this prefix uses."
+	case errors.Is(err, s3store.ErrNoCredentials):
+		return "set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY (and AWS_SESSION_TOKEN for\n" +
+			"STS credentials). In the lab: eval \"$(localstack token s3 local-ov-sync)\""
+	case isNetErr(err):
+		return fmt.Sprintf("cannot reach %s. Are you on the lab network?", cfg.Target.Endpoint)
+	case errors.Is(err, s3store.ErrDenied) && strings.Contains(err.Error(), "ExpiredToken"):
+		return "the credentials have expired (the lab's last 15 minutes). Mint fresh ones:\n" +
+			"eval \"$(localstack token s3 local-ov-sync)\""
+	case errors.Is(err, s3store.ErrDenied):
+		return fmt.Sprintf("the credentials may not touch %s/%s/, or have expired.\n"+
+			"Check that target.prefix is one they are allowed under (the lab's\n"+
+			"local-ov-sync role allows only JasperHG90/local; pick a folder with\n"+
+			"subdir), or mint fresh ones: eval \"$(localstack token s3 local-ov-sync)\"",
+			cfg.Target.Bucket, cfg.Target.Prefix)
+	}
+	return ""
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore storeFactory) int {
 	if newStore == nil {
 		newStore = s3Factory
 	}
+	out, errs := ui.New(stdout), ui.New(stderr)
+	usageError := func(format string, a ...any) int {
+		errs.Error(fmt.Errorf(format, a...), "run `ovsq --help` for the commands and options")
+		return 2
+	}
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		fmt.Fprint(stdout, usage)
+		out.Help(usageLine, intro, helpSections)
 		if len(args) == 0 {
 			return 2
 		}
@@ -73,29 +128,37 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 	}
 	if args[0] == "version" || args[0] == "--version" {
 		if len(args) > 1 {
-			fmt.Fprintf(stderr, "ovsq %s takes no arguments\n", args[0])
-			return 2
+			return usageError("ovsq %s takes no arguments", args[0])
 		}
 		fmt.Fprintln(stdout, "ovsq", version)
 		return 0
 	}
 	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "init", "status", "run":
+	default:
+		return usageError("unknown command %q: use init, status, run or version", cmd)
+	}
 	fs := flag.NewFlagSet("ovsq "+cmd, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, usage) }
+	fs.SetOutput(io.Discard) // errors are printed below, styled
 	del := false
+	path := ""
+	fs.StringVar(&path, "p", "", "the folder; default: the current folder")
+	fs.StringVar(&path, "path", "", "the folder; default: the current folder")
 	if cmd == "run" {
 		fs.BoolVar(&del, "delete", false, "also remove bucket keys whose file is gone from the folder")
 	}
 	// The flag package stops at the first argument that is not a flag, so
-	// parse again after each one: `ovsq run DIR --delete` works too.
+	// parse again after each one: `ovsq run -p DIR --delete` and
+	// `ovsq run --delete -p DIR` both work.
 	var positional []string
 	for {
 		if err := fs.Parse(rest); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
+				out.Help(usageLine, intro, helpSections)
 				return 0
 			}
-			return 2
+			return usageError("ovsq %s: %v", cmd, err)
 		}
 		if fs.NArg() == 0 {
 			break
@@ -103,50 +166,74 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 		positional = append(positional, fs.Arg(0))
 		rest = fs.Args()[1:]
 	}
+	pathSet := false
+	fs.Visit(func(f *flag.Flag) { pathSet = pathSet || f.Name == "p" || f.Name == "path" })
+	if pathSet && path == "" {
+		return usageError("-p needs a folder")
+	}
+	// A bare FOLDER still works, as it did before -p.
 	folder := "."
-	switch len(positional) {
-	case 0:
-	case 1:
+	switch {
+	case len(positional) > 1 || (len(positional) == 1 && path != ""):
+		return usageError("ovsq %s takes one folder, through -p", cmd)
+	case path != "":
+		folder = path
+	case len(positional) == 1:
 		folder = positional[0]
-	default:
-		fmt.Fprintf(stderr, "ovsq %s takes one FOLDER, got %d arguments\n", cmd, len(positional))
+	}
+	if st, err := os.Stat(folder); err != nil || !st.IsDir() {
+		errs.Error(fmt.Errorf("%s is not a folder", folder), "pass an existing folder with -p, or leave -p out to use the current one")
 		return 2
 	}
 
-	switch cmd {
-	case "init":
-		return initCmd(folder, stdout, stderr)
-	case "status", "run":
-	default:
-		fmt.Fprintf(stderr, "unknown command %q: use init, status, run or version\n", cmd)
-		return 2
+	if cmd == "init" {
+		return initCmd(folder, out, errs)
 	}
 
 	cfg, err := config.Load(folder, os.Environ())
 	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
+		errs.Error(err, "")
 		return 2
 	}
 	store, err := newStore(cfg)
 	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
+		errs.Error(err, hint(err, cfg))
 		return 2
 	}
+	abs, err := filepath.Abs(folder)
+	if err != nil {
+		abs = folder
+	}
+	t := cfg.Target
+	dest := t.Bucket + "/" + t.Prefix + "/"
+	if t.Subdir != "" {
+		dest += t.Subdir + "/"
+	}
+	title := "ovsq " + cmd
+	if cmd == "status" {
+		title += " (dry run: writes nothing)"
+	}
+	out.Panel(title, [][2]string{
+		{"Folder", abs},
+		{"Syncs to", dest},
+		{"Manifest", t.Bucket + "/" + cfg.ManifestKey()},
+	})
 	readOnly := cmd == "status"
 	cache, err := state.Open(filepath.Join(folder, scan.CacheFile), readOnly)
 	if err != nil {
-		fmt.Fprintln(stderr, "error: opening the local cache:", err)
+		errs.Error(fmt.Errorf("opening the local cache: %w", err),
+			"another ovsq run may hold it; wait for that one, or delete "+scan.CacheFile+" (it only saves re-hashing)")
 		return 2
 	}
 	defer cache.Close()
 
 	eng := &syncer.Engine{
 		Root: folder, Cfg: cfg, Store: store, Cache: cache, Hash: state.SHA256File,
-		Out: stdout, BatchSize: 100, Workers: 8,
+		Out: stdout, UI: out, BatchSize: 100, Workers: 8,
 	}
 	plan, err := eng.Prepare(ctx)
 	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
+		errs.Error(err, hint(err, cfg))
 		return 1
 	}
 	if readOnly {
@@ -154,27 +241,35 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, newStore 
 		return 0
 	}
 	if res := eng.Run(ctx, plan, del); res.Failed > 0 {
+		if h := hint(res.LastErr, cfg); h != "" {
+			out.Warn("%s", h)
+		}
 		return 1
 	}
 	return 0
 }
 
-func initCmd(folder string, stdout, stderr io.Writer) int {
+func initCmd(folder string, out, errs *ui.Printer) int {
 	path := filepath.Join(folder, config.FileName)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if errors.Is(err, os.ErrExist) {
-		fmt.Fprintf(stderr, "error: %s already exists; edit it instead\n", path)
+		errs.Error(fmt.Errorf("%s already exists", path), "edit it instead")
 		return 2
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
+		errs.Error(err, "")
 		return 2
 	}
 	defer f.Close()
 	if _, err := f.WriteString(config.Starter); err != nil {
-		fmt.Fprintln(stderr, "error:", err)
+		errs.Error(err, "")
 		return 2
 	}
-	fmt.Fprintf(stdout, "wrote %s: set target.prefix, then run `ovsq status %s`\n", path, folder)
+	next := "ovsq status"
+	if folder != "." {
+		next += " -p " + folder
+	}
+	out.Summary("wrote "+path, false)
+	out.Step("Set prefix and subdir in it, then run `%s`", next)
 	return 0
 }

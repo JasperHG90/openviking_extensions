@@ -18,6 +18,12 @@
 // JWKS, and writes a token to TOKEN_FILE shaped like the workload identity
 // Nomad gives job JOB for audience AUD: nomad_job_id JOB and a
 // global:default:JOB:... subject.
+//
+// A second issuer stands in for Vault's identity tokens (VAULT_ISSUER_ADDR,
+// public URL VAULT_ISSUER), with its own key. It writes VAULT_TOKEN_FILE,
+// shaped like the one `localstack token s3 local-ov-sync` mints for the
+// operator: audience VAULT_AUD, subject VAULT_SUB (the operator entity) and
+// the claim local_ov_sync = VAULT_LOCAL_OV_SYNC.
 package main
 
 import (
@@ -54,6 +60,30 @@ func main() {
 		log.Fatal(err)
 	}
 	go func() { log.Fatal(http.ListenAndServe(os.Getenv("ISSUER_ADDR"), issuerHandler(key, issuer))) }()
+	if addr := os.Getenv("VAULT_ISSUER_ADDR"); addr != "" {
+		vaultKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			log.Fatal(err)
+		}
+		vaultIssuer := os.Getenv("VAULT_ISSUER")
+		now := time.Now()
+		vaultToken, err := signToken(vaultKey, map[string]any{
+			"iss":           vaultIssuer,
+			"aud":           os.Getenv("VAULT_AUD"),
+			"sub":           os.Getenv("VAULT_SUB"),
+			"local_ov_sync": os.Getenv("VAULT_LOCAL_OV_SYNC"),
+			"iat":           now.Unix(),
+			"nbf":           now.Unix(),
+			"exp":           now.Add(15 * time.Minute).Unix(),
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(os.Getenv("VAULT_TOKEN_FILE"), []byte(vaultToken), 0o644); err != nil {
+			log.Fatal(err)
+		}
+		go func() { log.Fatal(http.ListenAndServe(addr, issuerHandler(vaultKey, vaultIssuer))) }()
+	}
 	ov := &fakeOV{files: map[string][]byte{}, dirs: map[string]bool{}, temp: map[string][]byte{},
 		images: map[string]bool{}, ghosts: map[string]bool{}}
 	log.Fatal(http.ListenAndServe(os.Getenv("FAKE_OV_ADDR"), ov))
@@ -67,8 +97,7 @@ func workloadToken(key *rsa.PrivateKey, issuer, job, aud string, now time.Time) 
 	if job == "" || aud == "" {
 		return "", fmt.Errorf("JOB and AUD must be set")
 	}
-	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": keyID})
-	claims, _ := json.Marshal(map[string]any{
+	return signToken(key, map[string]any{
 		"iss":             issuer,
 		"aud":             []string{aud},
 		"sub":             "global:default:" + job + ":" + job + ":" + job + ":" + aud,
@@ -79,7 +108,16 @@ func workloadToken(key *rsa.PrivateKey, issuer, job, aud string, now time.Time) 
 		"nbf":             now.Unix(),
 		"exp":             now.Add(time.Hour).Unix(),
 	})
-	signing := b64(header) + "." + b64(claims)
+}
+
+// signToken signs claims as an RS256 JWT under keyID.
+func signToken(key *rsa.PrivateKey, claims map[string]any) (string, error) {
+	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT", "kid": keyID})
+	body, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signing := b64(header) + "." + b64(body)
 	sum := sha256.Sum256([]byte(signing))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
 	if err != nil {

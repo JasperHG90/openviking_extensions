@@ -9,3 +9,7 @@
 - Added `decisions/0004-ovsq-is-written-in-go` with `kmctl new decision`.
 - Added `decisions/0005-ship-ovsq-as-stamped-static-binaries-from-the-release-workflow` with `kmctl new decision`.
 - Accepted `decisions/0005-ship-ovsq-as-stamped-static-binaries-from-the-release-workflow` (human:JasperHG90).
+
+## 2026-11-29
+
+- Added `decisions/0006-ovsq-styles-its-output-only-on-a-terminal` with `kmctl new decision`.

@@ -5,6 +5,7 @@ package s3store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -32,6 +33,23 @@ func Credentials() *credentials.Credentials {
 	})
 }
 
+// ErrNoCredentials means the chain found no access key, so every request
+// would go out anonymous and come back Access Denied.
+var ErrNoCredentials = errors.New("no S3 credentials found")
+
+// ErrDenied wraps a refusal: the credentials are not allowed the key, or have
+// expired. Credentials from STS last only as long as the session asked for.
+var ErrDenied = errors.New("S3 refused the credentials")
+
+// CheckCredentials fails with ErrNoCredentials when the chain finds no key.
+func CheckCredentials(creds *credentials.Credentials) error {
+	v, err := creds.Get()
+	if err != nil || v.AccessKeyID == "" {
+		return ErrNoCredentials
+	}
+	return nil
+}
+
 // New connects to endpoint (with its http:// or https:// scheme).
 func New(endpoint, region, bucket string, creds *credentials.Credentials) (*Store, error) {
 	u, err := url.Parse(endpoint)
@@ -53,12 +71,12 @@ func New(endpoint, region, bucket string, creds *credentials.Credentials) (*Stor
 func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 	obj, err := s.client.GetObject(ctx, s.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, notFound(err)
+		return nil, classify(err)
 	}
 	defer obj.Close()
 	body, err := io.ReadAll(obj)
 	if err != nil {
-		return nil, notFound(err)
+		return nil, classify(err)
 	}
 	return body, nil
 }
@@ -67,17 +85,24 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, error) {
 func (s *Store) Put(ctx context.Context, key string, body []byte) error {
 	_, err := s.client.PutObject(ctx, s.bucket, key, bytes.NewReader(body), int64(len(body)),
 		minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true})
-	return err
+	return classify(err)
 }
 
 // Delete removes key. Removing a missing key succeeds, as in S3.
 func (s *Store) Delete(ctx context.Context, key string) error {
-	return s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
+	return classify(s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}))
 }
 
-func notFound(err error) error {
-	if minio.ToErrorResponse(err).Code == minio.NoSuchKey {
+// classify maps S3's error codes to the errors callers act on.
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch code := minio.ToErrorResponse(err).Code; code {
+	case minio.NoSuchKey:
 		return syncer.ErrNotFound
+	case "AccessDenied", "ExpiredToken", "InvalidAccessKeyId", "SignatureDoesNotMatch", "InvalidToken":
+		return fmt.Errorf("%w: %s", ErrDenied, code)
 	}
 	return err
 }

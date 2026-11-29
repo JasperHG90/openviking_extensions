@@ -1,5 +1,5 @@
 ---
-description: "Sync a local folder into OpenViking through the ov-sync queue with ovsq and an S3 key scoped to your prefix, then check the whole pipeline on your laptop."
+description: "Sync a local folder into OpenViking through the ov-sync queue with ovsq and short-lived credentials from the lab, then check the whole pipeline on your laptop."
 stale_after: 2027-02-27
 sources:
   - resource: packages/ov-sync-queue/README.md
@@ -16,24 +16,20 @@ This guide gets one local folder into OpenViking through the ov-sync queue.
 JasperHG90/localstack takes them from there.
 
 `ovsq` runs on your laptop, never in CI. In CI, use the `openviking-sync`
-action, which logs in without a key.
+action.
 
-It authenticates with a static S3 key. No local route skips the key: the
-keyless logins in localstack are for Nomad jobs (a workload token) and
-GitHub Actions (a Vault token), and a laptop has neither. So you give it a
-key scoped to one prefix, which can read, write and delete under that
-prefix and nothing else.
-
-The examples use the prefix `JasperHG90/notes`. Use `<owner>/<name>` for your
-own.
+It needs no static key. `localstack token s3 local-ov-sync` turns your Vault
+login into S3 credentials that last 15 minutes and may only touch
+`ov-sync/JasperHG90/local/`. The consumer maps that prefix to
+`viking://user/jasper/resources/local/`, and each folder you sync picks its
+own place under it with `subdir`.
 
 ## Before you start
 
-- A clone of JasperHG90/localstack you can apply Terraform from, and Vault
-  access to read the key back.
+- The `localstack` CLI, logged in (`localstack login`), on the lab network.
 - For the local check at the end: Docker, Go 1.26 or later, `jq` and
-  `terraform` on PATH, and
-  the localstack clone beside this repo (or `LOCALSTACK_DIR` pointing at it).
+  `terraform` on PATH, and a localstack clone beside this repo (or
+  `LOCALSTACK_DIR` pointing at it).
 
 ## Steps
 
@@ -41,14 +37,12 @@ own.
 
 Download the archive for your platform from the newest
 `ov-sync-queue-v*` release on
-[the releases page](https://github.com/JasperHG90/openviking_extensions/releases).
-Each holds one `ovsq` binary, for `darwin-arm64`, `darwin-amd64`,
-`linux-amd64` or `linux-arm64`:
+[the releases page](https://github.com/JasperHG90/openviking_extensions/releases):
 
 ```bash
 # version: the newest ov-sync-queue-v* tag on the releases page.
 # platform: darwin-arm64, darwin-amd64, linux-amd64 or linux-arm64.
-version=0.1.0 platform=darwin-arm64
+version=0.2.0 platform=darwin-arm64
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/JasperHG90/openviking_extensions/releases/download/ov-sync-queue-v$version/ovsq-$version-$platform.tar.gz" |
     tar -xz -C ~/.local/bin ovsq
@@ -62,143 +56,89 @@ cd packages/ov-sync-queue
 go build -o ~/.local/bin/ovsq .
 ```
 
-### 2. Map your prefix to an OpenViking folder
+### 2. Configure the folder
 
-The consumer drops files whose prefix it has no mapping for, and they reach
-the bucket and go no further. In localstack, add the prefix to `prefixes` in
-`nomad_job.ov_sync_consumer` (`deployments/applications/services.tf`):
-
-```hcl
-prefixes = jsonencode({
-  # ...the entries already there
-  "JasperHG90/notes/" = "viking://user/jasper/resources/projects/notes/"
-})
-```
-
-Keep the trailing `/` on both sides.
-
-### 3. Create a key scoped to your prefix
-
-SeaweedFS reads its static keys from the `s3.json` template in
-`deployments/infrastructure/services/seaweedfs.hcl`. Today that file holds
-only the admin key. Do not hand the admin key to `ovsq`: it can do anything
-to every bucket.
-
-In `deployments/infrastructure/secrets.tf`, add a secret beside the admin
-key's. Put it under `default/seaweedfs/` so the SeaweedFS job can read it,
-because a Nomad job reads only `secret/data/default/<its job id>/*`:
-
-```hcl
-resource "random_password" "ovsq_notes_secret_key" {
-  length  = 40
-  special = false
-}
-
-resource "vault_kv_secret_v2" "ovsq_notes" {
-  mount = vault_mount.kvv2.path
-  name  = "default/seaweedfs/ovsq-notes"
-  data_json = jsonencode({
-    access_key = "ovsq-notes"
-    secret_key = random_password.ovsq_notes_secret_key.result
-  })
-}
-```
-
-Pass its path to the SeaweedFS template. In
-`deployments/infrastructure/services.tf`, add the variable next to
-`seaweedfs_secret`:
-
-```hcl
-      ovsq_notes_secret = vault_kv_secret_v2.ovsq_notes.path
-```
-
-Then add an identity to `seaweedfs.hcl`'s `s3.json` template. The whole
-file sits on one line, and invalid JSON there breaks S3 for every user once
-SeaweedFS restarts, so edit it with care. Insert a comma and the new entry
-just before the closing `]}`, so the line ends like this:
-
-```json
-...,"actions":["Admin","Read","Write","List","Tagging"]},{"name":"ovsq-notes","credentials":[{"accessKey":"{{ with secret "${ovsq_notes_secret}" }}{{ .Data.data.access_key }}{{ end }}","secretKey":"{{ with secret "${ovsq_notes_secret}" }}{{ .Data.data.secret_key }}{{ end }}"}],"actions":["Read:ov-sync/JasperHG90/notes/*","Write:ov-sync/JasperHG90/notes/*"]}]}
-```
-
-`Write` covers deletes. `ovsq` never lists the bucket, so the key needs no
-`List`. Apply both Terraform roots. The SeaweedFS job restarts with the new
-`s3.json`, and the consumer job picks up the new prefix map.
-
-### 4. Configure the folder
+In the folder you want to sync:
 
 ```console
-$ ovsq init ~/notes
+$ ovsq init
 ```
 
-Edit `~/notes/ov-sync-queue.toml` and set the prefix:
+Then set two keys in the `ov-sync-queue.toml` it wrote:
 
 ```toml
 [target]
-prefix = "JasperHG90/notes"
+prefix = "JasperHG90/local"     # the only prefix your credentials may write
+subdir = "client_rituals"       # this folder's place under it
 ```
 
-`subdir`, `source` and the `[sync]` filters are optional. Every key is in
-[the reference](../reference/ovsq-commands-and-config.md).
+A file at `<folder>/docs/a.md` then lands at
+`viking://user/jasper/resources/local/client_rituals/docs/a.md`.
 
-#### Several folders without a new prefix each
+What the three target keys do:
 
-Each new prefix means another localstack change: a map entry and a key.
-To skip that, map one broad prefix once, scope one key to it, and let each
-folder pick its place with `subdir`:
+| Key | What it is | Set it to |
+|---|---|---|
+| `prefix` | The area of the bucket you write to, `<owner>/<name>`. The consumer maps each prefix to one OpenViking folder, and your credentials must allow it. | `JasperHG90/local` |
+| `subdir` | This folder's place under the prefix, so several folders can share it. | A name per folder, e.g. `notes` or `client_rituals` |
+| `source` | Names this folder's manifest, `<prefix>/_state/ovsq-<source>.json`: the record of what it uploaded. | Leave it empty. It defaults to the subdir with other characters made dashes (`client-rituals`). |
 
-```hcl
-"JasperHG90/local/" = "viking://user/jasper/resources/"
-```
+Give every folder a different `subdir`. Two folders with the same one
+overwrite and delete each other's files. The `[sync]` filters choose which
+files go; every key is in [the reference](../reference/ovsq-commands-and-config.md).
 
-```toml
-[target]
-prefix = "JasperHG90/local"
-subdir = "projects/notes"   # lands in viking://user/jasper/resources/projects/notes/
-source = "notes"
-```
-
-Give every folder its own `subdir` and `source`, or they overwrite and
-delete each other's files. Scope the step 3 key to the broad prefix
-(`ov-sync/JasperHG90/local/*`). The trade-off: that one key can write
-anywhere under `resources/`.
-
-### 5. Give ovsq the key
-
-Read the key back from Vault:
-
-```console
-$ vault kv get -mount=secret default/seaweedfs/ovsq-notes
-```
-
-Then export it in the shell that runs `ovsq`:
+### 3. Get credentials
 
 ```bash
-export AWS_ACCESS_KEY_ID=ovsq-notes
-export AWS_SECRET_ACCESS_KEY=<secret_key from Vault>
+eval "$(localstack token s3 local-ov-sync)"
 ```
 
-Or put it in a profile in `~/.aws/credentials` and set `AWS_PROFILE`.
-Exported variables win over the profile, so unset `AWS_ACCESS_KEY_ID` and
-`MINIO_ROOT_USER` in that shell if you use one. Never
-put the key in `ov-sync-queue.toml`: it has no field for one.
+This sets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and
+`AWS_SESSION_TOKEN` for 15 minutes. Run it again when they expire; `ovsq`
+says when that happens. Outside the lab, any S3 key allowed to read, write
+and delete under your prefix works the same way through those variables.
 
-### 6. Sync
+### 4. Sync
 
 ```console
-$ ovsq status ~/notes          # what would change; writes nothing
-$ ovsq run ~/notes             # upload new and changed files
-$ ovsq run ~/notes --delete    # also remove files you deleted locally
+$ ovsq status                    # what would change; writes nothing
+$ ovsq run                       # upload new and changed files
+$ ovsq run --delete              # also remove files you deleted locally
+$ ovsq status -p ~/other/folder  # another folder than the current one
 ```
+
+Each command first prints where the files go, then what it is doing:
+scanning, reading the manifest, a count while it checks files, and each
+upload. The first run hashes every file, so a big folder takes a while;
+later runs skip files whose size and modification time have not changed.
 
 ## Check it worked
 
-- `ovsq status ~/notes` after a run shows `0 to upload, 0 to delete`.
-- The files appear under the folder you mapped in step 2, for example
-  `viking://user/jasper/resources/projects/notes/`. The consumer
+- `ovsq status` after a run ends with `0 to upload, 0 to delete`.
+- The files appear under
+  `viking://user/jasper/resources/local/<subdir>/`. The consumer
   rate-limits its writes, so a large folder takes a while.
-- An `Access Denied` from `ovsq` means the key's actions do not cover the
-  prefix in `ov-sync-queue.toml`. Check the two match exactly.
+
+## When something goes wrong
+
+`ovsq` prints the error and what to do about it. The common ones:
+
+| Message | Cause and fix |
+|---|---|
+| `no S3 credentials found` | Nothing set the `AWS_*` variables in this shell. Run step 3. |
+| `S3 refused the credentials: ExpiredToken` | The 15 minutes are up. Run step 3 again. |
+| `S3 refused the credentials: AccessDenied` | `prefix` is not one the credentials may write. Use `JasperHG90/local` and pick your folder with `subdir`. |
+| `cannot reach https://s3.lab.orangecluster.nl` | You are not on the lab network. |
+| `no ov-sync-queue.toml in ...` | Run `ovsq init` in that folder, or pass the right one with `-p`. |
+| `... lists ..., outside subdir ...; give this folder its own target.source` | Another folder writes the same manifest. Set `source` to a name of its own. |
+
+## Upgrading from 0.1.0
+
+0.2.0 defaults an empty `source` to the subdir. A config `ovsq init` wrote
+in 0.1.0 says `source = "local"` and keeps its manifest. If you wrote
+yours by hand, set a `subdir` and left `source` out, add
+`source = "local"`: without it the next run starts a new manifest and
+uploads every file again.
 
 ### Run the whole pipeline on your laptop
 
@@ -216,14 +156,14 @@ It reads the set-up from your localstack clone:
   Terraform.
 - The receiver and the consumer run the `ov-sync-consumer` image that
   `services.tf` deploys.
-- `ovsq` writes with a key scoped to its prefix, shaped like the one in
-  step 3. The test checks that the key can read, write and delete inside
-  the prefix, and is refused outside it.
+- `ovsq` gets its credentials as `localstack token s3 local-ov-sync` does,
+  from SeaweedFS's STS for the role `local-ov-sync`. The test checks they
+  can write inside the prefix and are refused outside it.
 
 The deployed image is built for linux/arm64. On an amd64 machine Docker
 needs emulation (Docker Desktop has it), or set `OVSQ_E2E_CONSUMER=source`.
 
-Only OpenViking and the Nomad token issuer are faked.
+Only OpenViking and the Nomad and Vault token issuers are faked.
 
 It ends with `PASS:` and the images it ran. Useful settings:
 

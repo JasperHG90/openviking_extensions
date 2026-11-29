@@ -31,11 +31,11 @@ expect() { # expect LINE OUTPUT
     grep -qF "$1" <<<"$2" || { echo "FAIL: missing '$1' in:"; echo "$2"; exit 1; }
 }
 out=$("$work/ovsq" status .); expect "2 to upload, 0 to delete, 0 unchanged" "$out"
-out=$("$work/ovsq" run .); expect "2 to upload, 0 to delete, 0 failed" "$out"; expect "skipped big.md" "$out"
-out=$("$work/ovsq" run .); expect "0 to upload, 0 to delete, 0 failed" "$out"
+out=$("$work/ovsq" run .); expect "2 uploaded, 0 deleted, 0 failed" "$out"; expect "skipped big.md" "$out"
+out=$("$work/ovsq" run .); expect "0 uploaded, 0 deleted, 0 failed" "$out"
 rm .ov-sync-queue.db
-out=$("$work/ovsq" run .); expect "0 to upload, 0 to delete, 0 failed" "$out"
+out=$("$work/ovsq" run .); expect "0 uploaded, 0 deleted, 0 failed" "$out"
 rm b.md; echo changed > docs/a.md
-out=$("$work/ovsq" run . --delete); expect "1 to upload, 1 to delete, 0 failed" "$out"
+out=$("$work/ovsq" run . --delete); expect "1 uploaded, 1 deleted, 0 failed" "$out"
 out=$("$work/ovsq" status .); expect "0 to upload, 0 to delete, 1 unchanged" "$out"
 echo "PASS: ovsq against SeaweedFS $(docker image inspect chrislusf/seaweedfs:latest --format '{{.Created}}')"

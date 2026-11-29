@@ -12,10 +12,13 @@ behind a worker pool, a rate limit, retries and a dead-letter subject.
 gets none of that.
 
 ```console
-$ ovsq init ~/notes                  # writes ov-sync-queue.toml; set target.prefix
-$ ovsq status ~/notes                # what would change; writes nothing
-$ ovsq run ~/notes                   # upload new and changed files
-$ ovsq run ~/notes --delete          # also remove keys whose file is gone
+$ cd ~/notes
+$ ovsq init                          # writes ov-sync-queue.toml; set prefix and subdir
+$ eval "$(localstack token s3 local-ov-sync)"   # 15-minute S3 credentials
+$ ovsq status                        # what would change; writes nothing
+$ ovsq run                           # upload new and changed files
+$ ovsq run --delete                  # also remove keys whose file is gone
+$ ovsq status -p ~/other             # another folder than the current one
 ```
 
 ## Install
@@ -29,7 +32,7 @@ Each holds one `ovsq` binary, for `darwin-arm64`, `darwin-amd64`,
 ```bash
 # version: the newest ov-sync-queue-v* tag on the releases page.
 # platform: darwin-arm64, darwin-amd64, linux-amd64 or linux-arm64.
-version=0.1.0 platform=darwin-arm64
+version=0.2.0 platform=darwin-arm64
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/JasperHG90/openviking_extensions/releases/download/ov-sync-queue-v$version/ovsq-$version-$platform.tar.gz" |
     tar -xz -C ~/.local/bin ovsq
@@ -46,19 +49,21 @@ go build -o ~/.local/bin/ovsq .
 
 ## Before files reach OpenViking
 
-`ovsq` delivers files into the bucket. Two things outside this repo decide
-whether they go further, both in JasperHG90/localstack:
+`ovsq` delivers files into the bucket. Localstack decides whether they go
+further, in two places:
 
-1. **The prefix map.** Add your prefix to `prefixes` in
-   `nomad_job.ov_sync_consumer` (`deployments/applications/services.tf`),
-   mapped to a `viking://` folder. A prefix missing there reaches the bucket
-   and goes no further.
-2. **A write credential.** The bucket has no writers by default. You need a
-   static S3 key allowed to read and write `ov-sync/<prefix>/*`. `ovsq` never
-   lists the bucket, so it needs no List.
+1. **The prefix map** (`deployments/applications/services.tf`) maps a
+   prefix to a `viking://` folder. A prefix missing there reaches the bucket
+   and goes no further. `JasperHG90/local/` maps to
+   `viking://user/jasper/resources/local/`.
+2. **The role `local-ov-sync`**, which `localstack token s3 local-ov-sync`
+   assumes for you. Its credentials last 15 minutes and may get, put and
+   delete only under `ov-sync/JasperHG90/local/`. `ovsq` never lists the
+   bucket, so it needs no List.
 
-[Set up ovsq](../../docs/how-to/set-up-ovsq.md) walks through both, the key
-included.
+So in the lab every folder uses the prefix `JasperHG90/local` and picks its
+own place with `subdir`. [Set up ovsq](../../docs/how-to/set-up-ovsq.md)
+walks through it.
 
 ## How it works
 
@@ -106,9 +111,9 @@ same keys: give each source its own `subdir`, or sync different files.
 bucket = "ov-sync"
 endpoint = "https://s3.lab.orangecluster.nl"
 region = "us-east-1"
-prefix = "JasperHG90/notes"   # <owner>/<name>, required
-subdir = ""                   # optional folder under the prefix
-source = "local"              # names this folder's manifest
+prefix = "JasperHG90/local"   # <owner>/<name>, required: the area you may write
+subdir = "notes"              # this folder's place under the prefix
+source = ""                   # names the manifest; empty: from the subdir
 
 [sync]
 include_folders = []          # e.g. ["docs", ".okf"]; empty means everything
@@ -128,7 +133,17 @@ in [the reference](../../docs/reference/ovsq-commands-and-config.md).
 The standard chain, first match wins: `AWS_ACCESS_KEY_ID`,
 `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`; then `MINIO_ROOT_USER` and
 `MINIO_ROOT_PASSWORD`; then the AWS shared credentials file (`AWS_PROFILE`
-picks the profile). Short-lived STS credentials work through the first.
+picks the profile). In the lab, `eval "$(localstack token s3 local-ov-sync)"`
+sets the first three for 15 minutes.
+
+## Output
+
+On a terminal `ovsq` draws boxes and colour, Typer style: a panel saying
+where the files go, a line per step (scanning, reading the manifest, a live
+count while it checks files), a `+` or `-` per upload or delete, and a
+closing summary. Errors come in a red panel with what to do about them.
+Piped or redirected, or with `NO_COLOR` set, it prints the same words as
+plain lines.
 
 ## Development
 
@@ -156,17 +171,21 @@ only: CI has no clone, and it is not a gate.
   That image is linux/arm64, so an amd64 host needs Docker's emulation.
   `OVSQ_E2E_CONSUMER=source` builds them from the clone instead, to test a
   change before it is released.
-- ovsq writes with a static key scoped to its prefix, shaped like the one
-  the how-to sets up, and the test checks the key is refused outside it.
+- ovsq gets its credentials as `localstack token s3 local-ov-sync` does:
+  SeaweedFS's STS trades a Vault-style identity token for that role. It
+  writes under `local_ov_sync_prefix`, into the folder the consumer's prefix
+  map names, and the test checks the credentials are refused outside it.
 - The consumer gets S3 credentials the production way: SeaweedFS's STS trades
   a Nomad-style workload token for the role `ov-sync-consumer.hcl` names,
   with `defaultEffect` Deny. SeaweedFS's `iam.json` is built as production
   builds it: `terraform console` evaluates `services.tf`'s own `iam_members`
   expression, and the result fills `seaweedfs.hcl`'s template. Only the
-  OIDC issuer URL is swapped for the fake one. So the test needs terraform
+  two OIDC issuer URLs and the operator entity's id are swapped for fake
+  ones. So the test needs terraform
   on PATH, and a change to the role, policy or trust in localstack shows up
   in the next run.
-- Only OpenViking and the Nomad token issuer are faked (`e2e/pipeline/`).
+- Only OpenViking and the Nomad and Vault token issuers are faked
+  (`e2e/pipeline/`).
   The catch-up pass is pushed out to 24h, so every change must arrive
   through an event.
 

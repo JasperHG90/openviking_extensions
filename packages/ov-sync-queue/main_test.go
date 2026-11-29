@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/config"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/fakestore"
+	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/s3store"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/scan"
 	"github.com/JasperHG90/openviking_extensions/packages/ov-sync-queue/internal/syncer"
 )
@@ -237,7 +239,7 @@ func TestStatusWritesNothing(t *testing.T) {
 	}
 
 	code, out = ovsq(t, store, "run", dir, "--delete")
-	if code != 0 || !strings.Contains(out, "2 to upload, 1 to delete, 0 failed") {
+	if code != 0 || !strings.Contains(out, "2 uploaded, 1 deleted, 0 failed") {
 		t.Fatalf("run disagrees with status (exit %d):\n%s", code, out)
 	}
 
@@ -374,6 +376,98 @@ func TestVersion(t *testing.T) {
 		}
 		if code := run(context.Background(), []string{arg, "extra"}, &out, &errOut, nil); code != 2 {
 			t.Errorf("%s extra: exit %d, want 2", arg, code)
+		}
+	}
+}
+
+func TestPathFlag(t *testing.T) {
+	dir := folder(t, baseConfig, map[string]string{"a.md": "a"})
+	for _, args := range [][]string{{"status", "-p", dir}, {"status", "--path", dir}, {"status", dir}} {
+		code, out := ovsq(t, fakestore.New(), args...)
+		if code != 0 || !strings.Contains(out, "1 to upload") {
+			t.Errorf("%v: exit %d, out %q", args, code, out)
+		}
+	}
+	if code, _ := ovsq(t, fakestore.New(), "status", "-p", dir, dir); code != 2 {
+		t.Errorf("-p plus a bare folder: exit %d, want 2", code)
+	}
+}
+
+func TestStatusSaysWhereFilesGo(t *testing.T) {
+	dir := folder(t, "[target]\nprefix = \"JasperHG90/local\"\nsubdir = \"client_rituals\"\n", map[string]string{"a.md": "a"})
+	_, out := ovsq(t, fakestore.New(), "status", "-p", dir)
+	for _, want := range []string{
+		"Syncs to: ov-sync/JasperHG90/local/client_rituals/",
+		"Manifest: ov-sync/JasperHG90/local/_state/ovsq-client-rituals.json",
+		"Found 1 file matching the config",
+		"No files synced from this folder yet.",
+		"Checking files: 1/1",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestNoCredentialsSaysHowToGetThem(t *testing.T) {
+	for _, k := range []string{"AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SECRET_KEY",
+		"AWS_SESSION_TOKEN", "MINIO_ROOT_USER", "MINIO_ROOT_PASSWORD", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY", "AWS_PROFILE"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "none"))
+	dir := folder(t, baseConfig, map[string]string{"a.md": "a"})
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"status", "-p", dir}, &out, &errOut, nil)
+	if code != 2 || !strings.Contains(errOut.String(), "no S3 credentials") ||
+		!strings.Contains(errOut.String(), "localstack token s3 local-ov-sync") {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+}
+
+// deniedStore refuses every call, as S3 does for a key the credentials may
+// not touch.
+type deniedStore struct{}
+
+func (deniedStore) Get(context.Context, string) ([]byte, error) {
+	return nil, fmt.Errorf("%w: AccessDenied", s3store.ErrDenied)
+}
+func (deniedStore) Put(context.Context, string, []byte) error { return s3store.ErrDenied }
+func (deniedStore) Delete(context.Context, string) error      { return s3store.ErrDenied }
+
+func TestDeniedNamesThePrefix(t *testing.T) {
+	dir := folder(t, "[target]\nprefix = \"JasperHG90/client_rituals\"\n", map[string]string{"a.md": "a"})
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"status", "-p", dir}, &out, &errOut,
+		func(config.Config) (syncer.Store, error) { return deniedStore{}, nil })
+	if code != 1 || !strings.Contains(errOut.String(), "may not touch ov-sync/JasperHG90/client_rituals/") {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+}
+
+func TestSharedManifestIsRefused(t *testing.T) {
+	// Subdirs a_b and a-b both default to source a-b: one manifest.
+	store := fakestore.New()
+	first := folder(t, "[target]\nprefix = \"JasperHG90/local\"\nsubdir = \"a_b\"\n", map[string]string{"x.md": "x"})
+	if code, _ := ovsq(t, store, "run", "-p", first); code != 0 {
+		t.Fatalf("first folder: exit %d", code)
+	}
+	second := folder(t, "[target]\nprefix = \"JasperHG90/local\"\nsubdir = \"a-b\"\n", map[string]string{"y.md": "y"})
+	var out, errOut bytes.Buffer
+	code := run(context.Background(), []string{"run", "-p", second, "--delete"}, &out, &errOut,
+		func(config.Config) (syncer.Store, error) { return store, nil })
+	if code != 1 || !strings.Contains(errOut.String(), "target.source") {
+		t.Fatalf("exit %d, stderr %q", code, errOut.String())
+	}
+	if _, ok := store.Snapshot()["JasperHG90/local/a_b/x.md"]; !ok {
+		t.Fatal("the second folder deleted the first folder's file")
+	}
+}
+
+func TestEmptyPathIsRefused(t *testing.T) {
+	dir := folder(t, baseConfig, map[string]string{"a.md": "a"})
+	for _, args := range [][]string{{"status", "-p", "", dir}, {"status", "-p="}} {
+		if code, _ := ovsq(t, fakestore.New(), args...); code != 2 {
+			t.Errorf("%q: exit %d, want 2", args, code)
 		}
 	}
 }

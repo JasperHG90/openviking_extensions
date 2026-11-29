@@ -34,6 +34,20 @@ func TestConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("an empty source comes from the subdir", func(t *testing.T) {
+		cases := map[string]string{"": "local", "client_rituals": "client-rituals", "notes/2026": "notes-2026", "__": "local"}
+		for subdir, want := range cases {
+			dir := write(t, "[target]\nprefix = \"a/b\"\nsubdir = \""+subdir+"\"\nsource = \"\"\n")
+			cfg, err := Load(dir, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Target.Source != want {
+				t.Errorf("subdir %q: source %q, want %q", subdir, cfg.Target.Source, want)
+			}
+		}
+	})
+
 	t.Run("the starter file loads once a prefix is set", func(t *testing.T) {
 		dir := write(t, strings.Replace(Starter, `prefix = ""`, `prefix = "a/b"`, 1))
 		if _, err := Load(dir, nil); err != nil {
@@ -78,7 +92,6 @@ func TestConfig(t *testing.T) {
 		"three-part":       {"[target]\nprefix = \"a/b/c\"\n", "target.prefix"},
 		"dotdot prefix":    {"[target]\nprefix = \"../b\"\n", "target.prefix"},
 		"source with dot":  {"[target]\nprefix = \"a/b\"\nsource = \"my.laptop\"\n", "target.source"},
-		"empty source":     {"[target]\nprefix = \"a/b\"\nsource = \"\"\n", "target.source"},
 		"subdir escapes":   {"[target]\nprefix = \"a/b\"\nsubdir = \"../x\"\n", "target.subdir"},
 		"subdir in state":  {"[target]\nprefix = \"a/b\"\nsubdir = \"_state/x\"\n", "target.subdir"},
 		"no scheme":        {"[target]\nprefix = \"a/b\"\nendpoint = \"s3.example\"\n", "target.endpoint"},
