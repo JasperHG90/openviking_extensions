@@ -84,7 +84,9 @@ What the three target keys do:
 | `source` | Names this folder's manifest, `<prefix>/_state/ovsq-<source>.json`: the record of what it uploaded. | Leave it empty. It defaults to the subdir with other characters made dashes (`client-rituals`). |
 
 Give every folder a different `subdir`. Two folders with the same one
-overwrite and delete each other's files. The `[sync]` filters choose which
+overwrite and delete each other's files. Never map the prefix to a folder that
+holds other things, such as `resources/` itself: the consumer's catch-up
+pass deletes every file under a mapped folder that has no bucket object. The `[sync]` filters choose which
 files go; every key is in [the reference](../reference/ovsq-commands-and-config.md).
 
 ### 3. Get credentials
